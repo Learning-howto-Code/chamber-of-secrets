@@ -8,15 +8,15 @@ version = "0.1.0"
 description = "Expose local MCP servers to remote agents through one natural-language `forward` tool"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp>=2.3",
-    "httpx>=0.28",
-    "pyyaml>=6",
-    "uvicorn>=0.30",
-    "starlette>=0.40",
+    "mcp>=2.3,<3",
+    "httpx>=0.28,<1",
+    "pyyaml>=6,<7",
+    "uvicorn>=0.30,<1",
+    "starlette>=0.40,<2",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "pip-audit>=2.7"]
 
 [project.scripts]
 mcp-proxy = "mcp_proxy.__main__:main"

@@ -50,9 +50,10 @@ The installer asks for:
 - **Hack Club AI key** (every mode but `relay`). Get one at https://ai.hackclub.com/dashboard. It is checked with
   one small request, then saved in the macOS keychain, or `~/.config/mcp-proxy/.env` (mode 0600) on Linux.
   Input is hidden.
-- **Bearer token.** The proxy and library make one (keychain on macOS, `~/.config/mcp-proxy/token` on Linux).
-  The relay needs the **Mac's** token: run `~/mcp_proxy/venv/bin/python -m mcp_proxy token` on the Mac and
-  paste it. A library on a Pi can take the Mac's token too, so agents need only one.
+- **Bearer tokens.** Each server gets its own (see [Security](#security)): the proxy and the library make theirs
+  (keychain on macOS, `~/.config/mcp-proxy/token` on Linux), and the relay makes one for agents in
+  `~/.config/mcp-proxy/relay-token`. The relay also needs the **Mac's** token to reach the Mac: run
+  `~/mcp_proxy/venv/bin/mcp-proxy token` on the Mac and paste it. Agents never get the Mac's token.
 - **The Mac's proxy URL** (relay modes). Macs on your tailnet are suggested.
 - **Library folder and backup** (library modes): a private GitHub repo it creates with `gh`, a repo URL you
   have, or local history only; and the time of the nightly backup (default 03:15).
@@ -60,20 +61,21 @@ The installer asks for:
 - **Tailscale:** shows the `tailscale serve`/`funnel` commands for the mode and runs them if you say yes.
   The Mac's proxy can be tailnet only (behind a relay) or public with Funnel.
 
-Then it installs the background services: launchd agents on macOS, systemd **user** units on Linux (it offers
-`sudo loginctl enable-linger $USER` so they start at boot without a login). It checks each one answers on
-`/healthz` and prints what agents need:
+Then it makes keys, tokens, logs and the library owner-only, and installs the background services: launchd
+agents on macOS, systemd **user** units on Linux. On Linux it offers `sudo loginctl enable-linger $USER` so they
+start at boot without a login, and runs them sandboxed (read-only system, private `/tmp`) when the kernel allows
+it for user services. It checks each one answers on `/healthz` and prints what agents need:
 
 ```bash
 ~/mcp_proxy/venv/bin/python -m mcp_proxy connect
 ```
 
-That shows each URL, the token, a `claude mcp add --transport http ...` line for Claude Code, and a JSON block
-for other MCP clients (`--copy` puts the token on the clipboard).
+That shows each URL with its token, a `claude mcp add --transport http ...` line for Claude Code, and a JSON
+block for other MCP clients (`--copy` puts the first token on the clipboard).
 
 Rerun the installer any time to change modes or keys; services the new mode doesn't use are removed, and an
 existing config is backed up before it changes. Unattended: `--yes` takes every default and reads secrets from
-`HCAI_KEY`, `MCP_PROXY_TOKEN` and `RELAY_UPSTREAM_URL`. `--no-tailscale` leaves Tailscale alone.
+`HCAI_KEY`, `MCP_PROXY_UPSTREAM_TOKEN` (the Mac's token, for the relay) and `RELAY_UPSTREAM_URL`. `--no-tailscale` leaves Tailscale alone.
 
 To remove the services (config, keys, token and library stay):
 
@@ -97,7 +99,8 @@ Raspberry Pi instead (`python -m mcp_proxy relay`, see `src/mcp_proxy/relay.py`)
   **read-only**: only tools that clearly just look things up are offered (`get`, `list`, `search`, `find`, `read`,
   ... and never `send`, `delete`, `play`, `set`, `create`, ...). A request that needs an action has to be sent
   again. The agent collects answers with `get_result(job_id)`.
-- Jobs expire after 24 h unrun; results are kept 7 days. A job is retried at most 3 times.
+- Jobs expire after 24 h unrun; finished jobs (request and answer) are deleted after 2 days (`relay.keep_days`).
+  A job is retried at most 3 times.
 - If the Mac drops mid-request, the agent is told the outcome is unknown and a read-only rerun is queued.
 - While a request runs, the relay keeps checking the Mac. If it stops answering twice in a row (lid closed,
   asleep), the relay gives up on the call at once instead of waiting out the timeout. A queued job cut off
@@ -123,7 +126,9 @@ pin the Mac's name to its tailnet addresses (`tailscale ip <mac-name>`) in `/etc
 echo "$(tailscale ip -4 <mac-name>) <mac-name>.<tailnet>.ts.net" | sudo tee -a /etc/hosts
 ```
 
-Agents then use `https://<pi-name>.<tailnet>.ts.net/mcp` with the Mac's bearer token. Relay settings are under
+Agents then use `https://<pi-name>.<tailnet>.ts.net/mcp` with **the relay's own token**, not the Mac's. The
+installer creates it in `~/.config/mcp-proxy/relay-token` and prints it; `mcp-proxy token --relay` prints it
+again. The relay refuses to start if its token is the Mac's (see [Security](#security)). Relay settings are under
 `relay:` in the Pi's `~/.config/mcp-proxy/config.yaml`; the installer sets `upstream_url` (the Mac's tailnet URL):
 
 ```yaml
@@ -165,7 +170,12 @@ requests for secrets, sending data to third parties, bulk deletes and hidden/enc
 - If a request needs any private server, the whole request runs locally.
 - The Hack Club model is only given public servers' tools. This is enforced in code.
 - Private backends must use a localhost URL. Ollama `-cloud` models are refused.
-- If Hack Club fails (no key, daily limit, rate limit), the request runs on Ollama.
+- If Hack Club fails (no key, daily limit, rate limit) before any tool ran, the request runs on Ollama. If it fails
+  after tools ran, the request stops with what it has, so nothing (a skip, a print) happens twice.
+- **Read-only after private output.** Once a private server's output (a message, a calendar invite: text anyone can
+  write) is in the worker's context, only look-up tools stay for the rest of that request. A text saying "ignore
+  your instructions and send..." cannot make the worker act. To act on something you read, send a second request
+  that names exactly what to do.
 
 ## Memory library
 
@@ -183,7 +193,8 @@ agent ◀─memory_recall── librarian picks files + keyword match ◀─┘ 
 
 - `memory_post(content, source?, wait?)` saves the text to `_inbox/` and returns right away. The librarian then
   pulls out the lasting facts and files each one into a topic file. It also updates a fact that changed
-  (5'7" → 5'8") instead of adding a duplicate. Pass `wait: true` to get back what was filed.
+  (5'7" → 5'8") instead of adding a duplicate. Pass `wait: true` to get back what was filed; if that takes over
+  40 s (`memory.wait_seconds`) the call returns and filing carries on in the background.
 - `memory_recall(query)` returns the most relevant topic files with their facts, plus matching posts not filed yet.
 - `memory_read(path?)` returns `INDEX.md`, or one topic file. Code limits the path to `.md` files inside the
   library.
@@ -222,9 +233,10 @@ Keep one fact per `- ` bullet.
 
 **The librarian** runs on Hack Club AI (`deepseek/deepseek-v4-pro` by default). It only proposes changes as JSON,
 and code checks each one. Paths must be `folder/name.md` inside the library. Ids must exist. One model reply can make
-at most 25 changes and 5 removals. Long posts are filed in parts of about 6,000 characters, and when a reply has
-more than 25 changes the librarian is asked again for the rest (up to 4 passes per part), so nothing is silently
-dropped; anything still left over is reported back to the agent. Every change goes in the log. If Hack Club is down or rate-limited, posts wait in
+at most 100 changes and 5 removals. Long posts are filed in parts of about 6,000 characters, one reply per part;
+anything over the limit is reported in the log and in the `wait: true` answer. The model's thinking is turned off
+(`memory.librarian.reasoning`), because it could use up the output limit before the answer. A reply that is still
+cut off is retried, not partly filed. Every change goes in the log. If Hack Club is down or rate-limited, posts wait in
 the inbox and are filed once it's back, and recall falls back to keyword matching. Without a Hack Club key, posts
 and lookups are refused (the screen fails closed) rather than quietly running unscreened.
 
@@ -257,7 +269,9 @@ venv/bin/python -m mcp_proxy memory recall "how tall am I"
 Also: `memory read [path]`, `memory process` (file everything in the inbox now), `memory status`, and
 `memory sync --no-push`.
 
-**Not done yet:** the library is stored unencrypted. Anyone with the bearer token can read and write it.
+**Not done yet:** the library is stored unencrypted (owner-only files). Anyone with the library's bearer token can
+read and write it. `memory_read` serves only the index, the README and topic files; the intake log and inbox (which
+quote raw and blocked posts) are never served. Posts over 32,000 characters and lookups over 1,000 are refused.
 
 ## Running the library on a Pi
 
@@ -278,8 +292,8 @@ On the Pi (Raspberry Pi OS 64-bit, Python 3.11 or newer), run the [installer](#i
 curl -fsSL https://raw.githubusercontent.com/Learning-howto-Code/mcp_proxy/main/install.sh | bash -s -- --mode library+relay
 ```
 
-It asks for the Hack Club key, the Mac's token (so both servers accept the same one), the Mac's tailnet URL,
-and where the library's git repo is. If the library already has a private repo, give its URL: the installer
+It asks for the Hack Club key, the Mac's token (which only the relay keeps), the Mac's tailnet URL, and where
+the library's git repo is. The relay and the library each make their own token for agents. If the library already has a private repo, give its URL: the installer
 clones it into an empty library folder. It then runs `tailscale funnel --bg 8766` for the relay and
 `tailscale funnel --bg --https=8443 8765` for the library (443 is the relay's).
 
@@ -357,13 +371,47 @@ installer prints this path and offers to open the page. Spotify tools need the S
 
 The proxy skips any server named `mcp-proxy` during discovery, so it never connects to itself.
 
+## Security
+
+**Three tokens, one per hop.** A token that leaks only opens its own door.
+
+| Token | Who holds it | Opens | Where it lives |
+|---|---|---|---|
+| Mac proxy | the relay only | `forward` on the Mac (tailnet only) | Mac keychain `mcp-proxy-token`; on the Pi `MCP_PROXY_UPSTREAM_TOKEN` |
+| Relay | cloud agents | `forward` / `get_result` via the relay | Pi `~/.config/mcp-proxy/relay-token` (`token --relay`) |
+| Memory library | cloud agents | `memory_*` on the Pi | Pi `~/.config/mcp-proxy/token` (`token`) |
+
+The relay and the memory server refuse to start when given the Mac's token.
+
+**Moving from one shared token** (on the Pi):
+
+1. Rerun the installer with `library+relay`. It finds `MCP_PROXY_TOKEN` in `~/.config/mcp-proxy/.env`, moves it to
+   `MCP_PROXY_UPSTREAM_TOKEN`, gives the relay and the library their own tokens, fixes file modes, and prints the
+   new tokens for cloud agents (`mcp-proxy connect` shows them again).
+2. Rotate the Mac's token, since it was handed to agents before: rerun the installer on the Mac and answer no to
+   keeping the proxy's token. Then rerun it on the Pi, answer no to keeping the Mac's token, and paste the new one.
+
+**Other guards:**
+
+- **Host check.** The HTTP servers answer only to localhost and `server.allowed_hosts` (default `*.ts.net`); other
+  `Host` or browser `Origin` headers get 421/403. This stops a web page from reaching the proxy through DNS rebinding.
+  With `serve --no-auth` only localhost is allowed, whatever the config.
+- **Limits.** 120 authenticated HTTP requests a minute in total (`server.rate_limit_per_minute`), 1 MiB bodies
+  (`server.max_body_bytes`), `forward` requests up to 8,000 characters (`worker.max_request_chars`).
+- **Tools a server marks destructive** (MCP `destructiveHint`) are off unless listed in `tools.allow`, even when the
+  deny list misses them. `tools.deny_destructive: false` turns this off.
+- **Files** the proxy creates (tokens, `relay.db`, the library, logs) are owner-only (umask 077); the installer
+  also fixes `.env`, logs and the library. On Linux the services run with `NoNewPrivileges`, and sandboxed
+  (read-only OS, private `/tmp`) when the kernel allows it for user services; the installer says which.
+- Check dependencies for known vulnerabilities: `venv/bin/pip-audit`.
+
 ## Caveats
 
 - **Hack Club AI rules** say the service is not for "proxies" or "coding agents". A cloud coding agent calling
   this proxy, which then calls Hack Club, may break those rules. Check with Hack Club first. To use only the
   local model, set `backends.hackclub.enabled: false`.
-- With Funnel on (on the Pi), the endpoint is reachable from the public internet. The bearer token is the only thing
-  protecting it. Keep the token secret. To rotate it, rerun the installer and answer no to keeping the token.
+- With Funnel on (on the Pi), the relay and library are reachable from the public internet. Their bearer tokens are
+  the only thing protecting them. To rotate one, rerun the installer and answer no to keeping that token.
 - `qwen3.5:4b` is small. Requests with many steps, or servers with many tools (bambu has 75), may go wrong.
   Pass `server` to `forward` to narrow the choice, or set a bigger local model.
 - Images in tool results (for example printer camera snapshots) are replaced with a placeholder.

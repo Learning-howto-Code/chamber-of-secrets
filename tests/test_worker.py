@@ -311,3 +311,39 @@ async def test_max_tokens_sent_only_when_set(monkeypatch):
     assert remote.max_tokens == 8192 and local.max_tokens is None
     assert build_screener(cfg).backend.max_tokens == 2048
     assert build_librarian_backend(cfg).max_tokens == 8192
+
+
+async def test_reasoning_flag_and_truncated_reply(monkeypatch):
+    from mcp_proxy.memory.librarian import build_librarian_backend
+
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": ""}, "finish_reason": "length"}]})
+
+    def backend(**kw):
+        return ChatBackend("h", "https://ai.hackclub.com/proxy/v1", "m", api_key="k",
+                           transport=httpx.MockTransport(handler), **kw)
+
+    assert (await backend(reasoning=False).chat([{"role": "user", "content": "hi"}])).truncated
+    await backend().chat([{"role": "user", "content": "hi"}])
+    assert bodies[0]["reasoning"] == {"enabled": False} and "reasoning" not in bodies[1]
+
+    monkeypatch.setenv("HCAI_KEY", "test-key")
+    assert build_librarian_backend(_deep_merge(DEFAULTS, {})).reasoning is False
+
+
+async def test_timeouts_become_backend_errors_even_on_the_retry():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(503, headers={"retry-after": "0.01"})
+        raise httpx.ReadTimeout("", request=request)
+
+    b = ChatBackend("h", "https://ai.hackclub.com/proxy/v1", "m", api_key="k", timeout=7,
+                    transport=httpx.MockTransport(handler))
+    with pytest.raises(BackendError, match="timed out after 7s"):
+        await b.chat_with_retry([{"role": "user", "content": "hi"}])

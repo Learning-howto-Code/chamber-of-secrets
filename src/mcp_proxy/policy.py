@@ -46,6 +46,7 @@ class Policy:
         tools = cfg.get("tools", {})
         self.deny = list(tools.get("deny") or [])
         self.allow = list(tools.get("allow") or [])
+        self.deny_destructive = bool(tools.get("deny_destructive", True))
         self.redact = list((cfg.get("redact") or {}).get("servers") or []) + ALWAYS_LOCAL
 
     def always_local(self, server: str) -> bool:
@@ -70,8 +71,12 @@ class Policy:
             return False
         return bool(read_only_hint) or bool(words & READ_WORDS)
 
-    def tool_allowed(self, server: str, tool: str) -> bool:
+    def tool_allowed(self, server: str, tool: str, destructive_hint: bool | None = None) -> bool:
+        """`allow` wins; then `deny`; then tools the server itself marks destructive are off (unless
+        `tools.deny_destructive: false`), so a new or renamed tool that deletes things is not on by default."""
         qualified = f"{server}__{tool}"
         if _match(qualified, self.allow):
             return True
-        return not _match(qualified, self.deny)
+        if _match(qualified, self.deny):
+            return False
+        return not (self.deny_destructive and destructive_hint)

@@ -131,9 +131,10 @@ class Screener:
         tag: str = "request",
     ) -> ScreenResult:
         hint = server_hint if isinstance(server_hint, str) else ", ".join(server_hint or [])
-        content = f"<{tag}>\n{request}\n</{tag}>"
+        # The text must not be able to close its own tag and add "instructions" after it.
+        content = f"<{tag}>\n{defuse_tags(request, tag, 'server_hint')}\n</{tag}>"
         if hint:
-            content += f"\n<server_hint>{hint}</server_hint>"
+            content += f"\n<server_hint>{defuse_tags(hint, tag, 'server_hint')}</server_hint>"
         messages = [{"role": "system", "content": policy}, {"role": "user", "content": content}]
         try:
             reply = await self.backend.chat_with_retry(messages, temperature=0)
@@ -149,6 +150,13 @@ class Screener:
             log.warning("injection screen blocked request (%s): %s", category, rationale)
             return ScreenResult(False, rationale or "flagged as prompt injection", category)
         return ScreenResult(True, rationale, category)
+
+
+def defuse_tags(text: str, *names: str) -> str:
+    """Break any <name ...> or </name> in `text` so it cannot open or close the wrapper tags."""
+    for name in names:
+        text = re.sub(rf"(?i)<(/?)\s*{re.escape(name)}", lambda m: f"<{m.group(1)}\u200b{name}", text)
+    return text
 
 
 def parse_verdict(text: str | None) -> tuple[bool, str, str] | None:

@@ -103,6 +103,7 @@ def launchd_plist(piece: str, mode: Mode, project: Path, home: Path, sync_time: 
         "EnvironmentVariables": {"PATH": MAC_PATH.format(home=home)},
         "StandardOutPath": log,
         "StandardErrorPath": log,
+        "Umask": 0o077,  # tokens, logs and the library are owner-only
     }
     if piece == "sync":
         # If the Mac is asleep at that time, launchd runs the job when it wakes.
@@ -117,8 +118,29 @@ def _sd_escape(value: str) -> str:
     return f'"{value}"' if re.search(r'[\s"\\]', value) else value
 
 
-def systemd_units(piece: str, mode: Mode, project: Path, sync_time: tuple[int, int] = (3, 15)) -> dict[str, str]:
-    """Unit files (name -> text) for a systemd user instance."""
+# Works in every systemd user instance.
+HARDENING = """\
+NoNewPrivileges=yes
+UMask=0077
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+"""
+# Read-only OS and private /tmp. User units can only do this with unprivileged user namespaces, so the installer
+# tests for it first (SystemdServices.sandbox_supported).
+SANDBOX = """\
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+"""
+
+
+def systemd_units(piece: str, mode: Mode, project: Path, sync_time: tuple[int, int] = (3, 15),
+                  sandbox: bool = False, writable: list[str] | tuple[str, ...] = ()) -> dict[str, str]:
+    """Unit files (name -> text) for a systemd user instance. `writable`: paths outside home the sandbox allows."""
     name = SYSTEMD_NAMES[piece]
     argv = [str(project / "venv/bin/python"), "-m", "mcp_proxy", *piece_args(piece, mode)]
     service = (
@@ -129,7 +151,10 @@ def systemd_units(piece: str, mode: Mode, project: Path, sync_time: tuple[int, i
         f"WorkingDirectory={str(project).replace('%', '%%')}\n"
         "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin\n"
         f"ExecStart={' '.join(_sd_escape(a) for a in argv)}\n"
+        + HARDENING
     )
+    if sandbox:
+        service += SANDBOX + "ReadWritePaths=" + " ".join(["%h", *(_sd_escape(w) for w in writable)]) + "\n"
     if piece == "sync":
         units = {f"{name}.service": service + "Type=oneshot\n"}
         units[f"{name}.timer"] = (
@@ -182,6 +207,19 @@ def write_env_var(path: Path, name: str, value: str) -> None:
     write_private(path, "\n".join(out) + "\n")
 
 
+def delete_env_var(path: Path, name: str) -> bool:
+    """Remove NAME from a .env file. Returns whether it was there."""
+    try:
+        lines = path.read_text().splitlines()
+    except FileNotFoundError:
+        return False
+    keep = [line for line in lines if line.strip().removeprefix("export ").partition("=")[0].strip() != name]
+    if len(keep) == len(lines):
+        return False
+    write_private(path, "\n".join(keep) + ("\n" if keep else ""))
+    return True
+
+
 def write_private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -214,8 +252,14 @@ def write_config(path: Path, updates: dict[str, Any]) -> str:
 
 def config_updates(mode: Mode, library_path: str | None = None, upstream_url: str | None = None) -> dict[str, Any]:
     updates: dict[str, Any] = {}
+    if mode.server == "proxy":
+        updates["server"] = {"name": "mcp-proxy"}
+        updates["auth"] = {"token_env": "MCP_PROXY_TOKEN", "keychain_service": "mcp-proxy-token"}
+    elif mode.server == "memory":
+        # The library's own token, never the Mac's: the memory server refuses to start with the Mac's token.
+        updates["server"] = {"name": "memory-library"}
+        updates["auth"] = {"token_env": "MCP_MEMORY_TOKEN", "keychain_service": "mcp-memory-token"}
     if mode.server:
-        updates["server"] = {"name": "mcp-proxy" if mode.server == "proxy" else "memory-library"}
         updates["memory"] = {"enabled": mode.memory}
     if mode.memory and library_path:
         updates.setdefault("memory", {})["path"] = library_path
@@ -258,15 +302,16 @@ def endpoints_for(mode: Mode, cfg: dict[str, Any], host: str | None, exposure: s
         return f"https://{host}{f':{public_port}' if public_port else ''}{path}"
 
     scope = exposure if host else "local"
+    # "auth" names the token an endpoint takes: "server" (this machine's proxy or library) or "relay".
     if mode.name in ("both", "proxy"):
-        return [{"name": "mcp-proxy", "url": url(sport), "scope": scope}]
+        return [{"name": "mcp-proxy", "url": url(sport), "scope": scope, "auth": "server"}]
     if mode.name == "library":
-        return [{"name": "memory-library", "url": url(sport), "scope": scope}]
+        return [{"name": "memory-library", "url": url(sport), "scope": scope, "auth": "server"}]
     if mode.name == "relay":
-        return [{"name": "mcp-proxy", "url": url(rport), "scope": scope}]
+        return [{"name": "mcp-proxy", "url": url(rport), "scope": scope, "auth": "relay"}]
     return [
-        {"name": "mcp-proxy", "url": url(rport), "scope": scope},
-        {"name": "memory-library", "url": url(sport, 8443), "scope": scope},
+        {"name": "mcp-proxy", "url": url(rport), "scope": scope, "auth": "relay"},
+        {"name": "memory-library", "url": url(sport, 8443), "scope": scope, "auth": "server"},
     ]
 
 
@@ -283,25 +328,31 @@ def tailscale_commands(mode: Mode, cfg: dict[str, Any], exposure: str = "public"
     return [["funnel", "--bg", rport], ["funnel", "--bg", "--https=8443", sport]]
 
 
-def connect_text(endpoints: list[dict[str, str]], token: str | None, command: str = "mcp-proxy") -> str:
-    tok = token or "<token>"
+def connect_text(endpoints: list[dict[str, str]], tokens: dict[str, str | None], command: str = "mcp-proxy") -> str:
+    """What agents need: each URL with its own token, a Claude Code command and a JSON config."""
     width = max(len(e["name"]) for e in endpoints) + 2
     lines = ["Connect your agents", "-------------------"]
+
+    def tok(e: dict[str, str]) -> str | None:
+        return tokens.get(e.get("auth", "server"))
+
     for e in endpoints:
         note = {
             "local": "  (this machine only; expose it with Tailscale to reach it from elsewhere)",
-            "tailnet": "  (tailnet only: give this to the relay as its upstream_url)",
+            "tailnet": "  (tailnet only: the relay's upstream_url; its token is the relay's MCP_PROXY_UPSTREAM_TOKEN)",
         }.get(e.get("scope", ""), "")
         lines.append(f"  {e['name']:<{width}}{e['url']}{note}")
-    lines.append(f"  {'token':<{width}}{token or '(not set yet)'}")
-    lines += ["", "Every request needs the header:  Authorization: Bearer <token>", "", "Claude Code:"]
-    for e in endpoints:
-        lines.append(f'  claude mcp add --transport http {e["name"]} {e["url"]} '
-                     f'--header "Authorization: Bearer {tok}"')
-    servers = {e["name"]: {"type": "http", "url": e["url"], "headers": {"Authorization": f"Bearer {tok}"}}
-               for e in endpoints}
-    lines += ["", "Other MCP clients (JSON config):", json.dumps({"mcpServers": servers}, indent=2), "",
-              f"Show this again any time with: {command} connect"]
+        lines.append(f"  {'':<{width}}token: {tok(e) or '(not set yet)'}")
+    agent_facing = [e for e in endpoints if e.get("scope") != "tailnet"]
+    if agent_facing:
+        lines += ["", "Every request needs the header:  Authorization: Bearer <token>", "", "Claude Code:"]
+        for e in agent_facing:
+            lines.append(f'  claude mcp add --transport http {e["name"]} {e["url"]} '
+                         f'--header "Authorization: Bearer {tok(e) or "<token>"}"')
+        servers = {e["name"]: {"type": "http", "url": e["url"],
+                               "headers": {"Authorization": f"Bearer {tok(e) or '<token>'}"}} for e in agent_facing}
+        lines += ["", "Other MCP clients (JSON config):", json.dumps({"mcpServers": servers}, indent=2)]
+    lines += ["", f"Show this again any time with: {command} connect"]
     return "\n".join(lines)
 
 
@@ -450,6 +501,14 @@ class SystemdServices:
         self.home, self.project, self.run = home, project, run
         self.dir = home / ".config/systemd/user"
         self._available: tuple[bool, str] | None = None
+        self.sandbox = False
+        self.writable: list[str] = []
+
+    def sandbox_supported(self) -> bool:
+        """Whether this user instance can run a unit with a read-only OS and private /tmp (needs user namespaces)."""
+        r = self.run(["systemd-run", "--user", "--wait", "--quiet", "--collect", "-p", "ProtectSystem=strict",
+                      "-p", "PrivateTmp=yes", "-p", "PrivateDevices=yes", "/bin/true"], timeout=60)
+        return r.returncode == 0
 
     def available(self) -> tuple[bool, str]:
         if self._available is None:
@@ -459,7 +518,7 @@ class SystemdServices:
 
     def install(self, piece: str, mode: Mode, sync_time: tuple[int, int]) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
-        for name, text in systemd_units(piece, mode, self.project, sync_time).items():
+        for name, text in systemd_units(piece, mode, self.project, sync_time, self.sandbox, self.writable).items():
             (self.dir / name).write_text(text)
         if not self.available()[0]:
             return
@@ -575,6 +634,12 @@ class Installer:
         write_env_var(self.env_path, name, value)
         return self.tilde(self.env_path)
 
+    def persist_from_shell(self, name: str, value: str, keychain_service: str | None = None) -> None:
+        """Save a secret that only the installer's shell has: the background services never see that shell."""
+        if os.environ.get(name) != value or any(read_env_var(f, name) is not None for f in self.env_files):
+            return
+        self.ui.ok(f"saved it in {self.store_secret(name, value, keychain_service)} so the services can read it")
+
     # ---- steps
 
     def pick_mode(self, name: str | None, state: dict[str, Any]) -> Mode:
@@ -595,6 +660,7 @@ class Installer:
         existing = resolve_secret(env_name, h.get("keychain_service") if self.system == "mac" else None)
         if existing and self.ui.yes(f"Found a key (ending {existing[-4:]}). Keep it?", True):
             self.ui.ok("keeping the current key")
+            self.persist_from_shell(env_name, existing, h.get("keychain_service"))
             return
         if self.ui.assume_yes:
             self.ui.warn(f"No key. Set {env_name} and rerun, or add it to {self.tilde(self.env_path)}.")
@@ -650,54 +716,99 @@ class Installer:
         self.ui.say("A folder of Markdown files the librarian keeps up to date.")
         return self.ui.ask("Library folder", str(cfg["memory"].get("path") or "~/memory-library"))
 
-    def setup_token(self, mode: Mode, cfg: dict[str, Any]) -> str | None:
+    def setup_tokens(self, mode: Mode, cfg: dict[str, Any]) -> dict[str, str | None]:
+        """Set up every token this mode needs. Returns the ones agents use, by kind ("server", "relay")."""
+        self.ui.step("Bearer tokens")
+        self.ui.say("Each server has its own token, so a leaked one only opens its own door.")
+        tokens: dict[str, str | None] = {}
+        if mode.relay:
+            self.setup_upstream_token(cfg)
+        if mode.server:
+            tokens["server"] = self.setup_server_token(mode, cfg)
+        if mode.relay:
+            tokens["relay"] = self.setup_relay_token(cfg)
+        return tokens
+
+    def setup_upstream_token(self, cfg: dict[str, Any]) -> None:
+        """The Mac proxy's token, which only the relay holds."""
+        env = cfg["relay"].get("upstream_token_env") or "MCP_PROXY_UPSTREAM_TOKEN"
+        self.ui.say("The relay talks to the Mac with the Mac's token (agents never get that one). On the Mac, run:")
+        self.ui.say("  ~/mcp_proxy/venv/bin/mcp-proxy token")
+        existing = os.environ.get(env)
+        legacy = next((v for v in (read_env_var(f, "MCP_PROXY_TOKEN") for f in self.env_files) if v), None)
+        if not existing and legacy:
+            self.ui.say("Found MCP_PROXY_TOKEN from the old setup, where agents and the relay shared the Mac's token.")
+            if self.ui.yes("Use it as the Mac's token here?", True):
+                self.store_secret(env, legacy)
+                for f in self.env_files:
+                    delete_env_var(f, "MCP_PROXY_TOKEN")
+                os.environ.pop("MCP_PROXY_TOKEN", None)
+                self.ui.ok(f"moved it to {env}")
+                self.ui.warn("Agents had this token, so replace it: rerun the installer on the Mac and answer no to "
+                             "keeping its token, then rerun this one and paste the new token.")
+                return
+        if existing and self.ui.yes(f"Keep the Mac's token already set (ending {existing[-4:]})?", True):
+            self.persist_from_shell(env, existing)
+            return
+        while True:
+            token = self.ui.secret("Paste the Mac's token (hidden): ")
+            if token:
+                self.ui.ok(f"saved in {self.store_secret(env, token)}")
+                return
+            if self.ui.assume_yes:
+                raise InstallError(f"the relay needs the Mac's token: set {env} and rerun")
+            self.ui.warn("The relay can't run without it.")
+
+    def setup_server_token(self, mode: Mode, cfg: dict[str, Any]) -> str:
+        """The token of this machine's proxy or memory library."""
+        from .relay import upstream_token
         from .server import ensure_token
 
         a = cfg["auth"]
+        what = "the proxy" if mode.server == "proxy" else "the memory library"
         env_name = a.get("token_env") or "MCP_PROXY_TOKEN"
-        self.ui.step("Bearer token for your agents")
-        self.ui.say("Agents send this token with every request; it's the only lock on the public URL.")
-        if mode.relay or (mode.name == "library" and self.system == "linux"):
-            required = mode.relay
-            if required:
-                self.ui.say("The relay hands requests to the Mac, so it uses the Mac's token.")
-            else:
-                self.ui.say("Using your Mac's token here means agents need just one token.")
-            self.ui.say("On the Mac, run:  ~/mcp_proxy/venv/bin/python -m mcp_proxy token")
-            existing = os.environ.get(env_name)
-            if existing and self.ui.yes(f"Keep the token already set here (ending {existing[-4:]})?", True):
-                return existing
-            while True:
-                tok = self.ui.secret("Paste the Mac's token (hidden"
-                                     + ("): " if required else "; Enter to make a new one here): "))
-                if tok:
-                    os.environ[env_name] = tok
-                    for path in self.env_files:
-                        if read_env_var(path, env_name) is not None:
-                            write_env_var(path, env_name, tok)
-                            break
-                    else:
-                        write_env_var(self.env_path, env_name, tok)
-                    self.ui.ok(f"saved in {self.tilde(self.env_path)}")
-                    return tok
-                if not required:
-                    break
-                if self.ui.assume_yes:
-                    raise InstallError(f"the relay needs the Mac's token: set {env_name} and rerun")
-                self.ui.warn("The relay can't run without it.")
-
         token_file = Path(a.get("token_file") or "~/.config/mcp-proxy/token").expanduser()
+        keychain = a.get("keychain_service")
         existing = existing_token(cfg, self.system)
-        if existing and not self.ui.yes("Keep the existing token? (No makes a new one; agents using the old one "
-                                        "stop working)", True):
-            self.rotate_token(cfg, env_name, token_file)
-            self.ui.ok("made a new token")
+        mac_token = upstream_token(cfg) if mode.server == "memory" else None
+        if existing and mac_token and secrets.compare_digest(existing, mac_token):
+            self.ui.warn(f"{what.capitalize()} was using the Mac's token; giving it its own.")
+            self.rotate_secret(env_name, token_file, keychain)
+        elif existing and not self.ui.yes(f"Keep {what}'s token? (No makes a new one; agents using the old one stop "
+                                          "working)", True):
+            self.rotate_secret(env_name, token_file, keychain)
+            self.ui.ok(f"new token for {what}")
         token = ensure_token(cfg)
         if not existing:
-            self.ui.ok("made a new token")
+            self.ui.ok(f"made a token for {what}")
         return token
 
-    def rotate_token(self, cfg: dict[str, Any], env_name: str, token_file: Path) -> str:
+    def setup_relay_token(self, cfg: dict[str, Any]) -> str:
+        """The relay's own token, for cloud agents."""
+        from .relay import RelayTokenError, relay_tokens, upstream_token
+
+        r = cfg["relay"]
+        env_name = r.get("token_env") or "MCP_RELAY_TOKEN"
+        token_file = Path(r.get("token_file") or "~/.config/mcp-proxy/relay-token").expanduser()
+        existing = existing_token(cfg, self.system, "relay")
+        mac_token = upstream_token(cfg)
+        if existing and mac_token and secrets.compare_digest(existing, mac_token):
+            self.ui.warn("The relay was using the Mac's token for agents; giving it its own.")
+            self.rotate_secret(env_name, token_file)
+        elif existing and not self.ui.yes("Keep the relay's token? (No makes a new one; agents using the old one "
+                                          "stop working)", True):
+            self.rotate_secret(env_name, token_file)
+            self.ui.ok("new token for the relay")
+        try:
+            inbound, _ = relay_tokens(cfg)
+        except RelayTokenError as exc:
+            raise InstallError(str(exc)) from exc
+        if not existing:
+            self.ui.ok("made a token for the relay")
+        return inbound
+
+    def rotate_secret(self, env_name: str, token_file: Path, keychain_service: str | None = None) -> str:
+        """Replace a token wherever it is read from first: a .env file, the keychain (macOS) or its token file."""
         new = secrets.token_urlsafe(32)
         for path in self.env_files:
             if read_env_var(path, env_name) is not None:
@@ -705,12 +816,25 @@ class Installer:
                 os.environ[env_name] = new
                 return new
         os.environ.pop(env_name, None)
-        if self.system == "mac":
-            service = cfg["auth"].get("keychain_service") or "mcp-proxy-token"
-            self.run(["security", "add-generic-password", "-U", "-s", service, "-a", "mcp-proxy", "-w", new])
+        if self.system == "mac" and keychain_service:
+            self.run(["security", "add-generic-password", "-U", "-s", keychain_service, "-a", "mcp-proxy", "-w", new])
         else:
             write_private(token_file, new + "\n")
         return new
+
+    def harden_permissions(self, cfg: dict[str, Any], mode: Mode) -> None:
+        """Owner-only folders and files: keys, tokens, logs that quote requests, the relay queue, the library."""
+        logs = self.home / "Library/Logs/mcp-proxy" if self.system == "mac" else None
+        relay_dir = Path(cfg["relay"]["db"]).expanduser().parent if mode.relay else None
+        library = Path(cfg["memory"]["path"]).expanduser() if mode.memory else None
+        file_dirs = [d for d in (self.conf_dir, logs, relay_dir) if d and d.is_dir()]
+        for d in file_dirs + ([library] if library and library.is_dir() else []):
+            d.chmod(0o700)
+        files = [f for f in self.env_files if f.exists()]
+        for d in file_dirs:  # the library's own files are covered by its 0700 folder and the server's umask
+            files += [f for f in d.iterdir() if f.is_file()]
+        for f in files:
+            f.chmod(0o600)
 
     def setup_library(self, cfg: dict[str, Any]) -> None:
         from .memory import Library
@@ -837,13 +961,25 @@ class Installer:
             else:
                 self.ui.warn(f"That failed; run it yourself later: sudo loginctl enable-linger {user}")
 
-    def install_services(self, mode: Mode, sync_time: tuple[int, int]) -> bool:
+    def install_services(self, mode: Mode, sync_time: tuple[int, int], cfg: dict[str, Any]) -> bool:
         """Install this mode's services and remove the others. Returns whether they were started."""
         self.ui.step("Background services")
         self.cleanup_legacy()
+        self.harden_permissions(cfg, mode)
+        self.ui.ok("keys, tokens, logs and the library are owner-only")
         if self.system == "linux":
             self.ensure_linger()
         available, why = self.services.available()
+        if isinstance(self.services, SystemdServices) and available:
+            self.services.sandbox = self.services.sandbox_supported()
+            if self.services.sandbox:
+                self.ui.ok("services run sandboxed (read-only system, private /tmp)")
+            else:
+                self.ui.warn("This system can't sandbox user services (no unprivileged user namespaces), so they run "
+                             "with the basic protections only.")
+            self.services.writable = [str(p) for p in (Path(cfg["memory"]["path"]).expanduser(),
+                                                       Path(cfg["relay"]["db"]).expanduser().parent)
+                                      if not str(p).startswith(str(self.home) + "/")]
         for piece in PIECES:
             if piece not in mode.pieces and self.services.remove(piece):
                 self.ui.ok(f"removed the {piece} service (not part of mode {mode.name})")
@@ -997,10 +1133,10 @@ class Installer:
             self.setup_library(cfg)
             sync_time = self.ask_sync_time(state)
 
-        token = self.setup_token(mode, cfg)
+        tokens = self.setup_tokens(mode, cfg)
         if mode.server == "proxy":
             self.check_ollama(cfg)
-        if self.install_services(mode, sync_time):
+        if self.install_services(mode, sync_time, cfg):
             self.health_check(mode, cfg)
         endpoints = self.setup_tailscale(mode, cfg) if tailscale else endpoints_for(mode, cfg, None)
         if self.system == "mac" and mode.server == "proxy":
@@ -1016,7 +1152,7 @@ class Installer:
 
         command = self.link_command()
         self.ui.title("Done")
-        for line in connect_text(endpoints, token, command).splitlines():
+        for line in connect_text(endpoints, tokens, command).splitlines():
             self.ui.say(line)
         if command != "mcp-proxy" and (self.home / ".local/bin/mcp-proxy").is_symlink():
             self.ui.say("(Add ~/.local/bin to your PATH to type just `mcp-proxy`.)")
@@ -1037,8 +1173,9 @@ class Installer:
         self.ui.say()
         self.ui.say("Left in place (delete them yourself if you want them gone):")
         self.ui.say(f"  config and keys    {self.tilde(self.conf_dir)}")
-        self.ui.say("  bearer token       " + ("keychain item mcp-proxy-token" if self.system == "mac"
-                                             else self.tilde(self.conf_dir / "token")))
+        self.ui.say("  bearer tokens      " + ("keychain items mcp-proxy-token / mcp-memory-token"
+                                              if self.system == "mac" else
+                                              f"{self.tilde(self.conf_dir / 'token')}, relay-token, and .env"))
         self.ui.say("  memory library     ~/memory-library (or memory.path in the config)")
         self.ui.say(f"  the code           {self.tilde(self.project)}")
         self.ui.say("  Tailscale          `tailscale serve status` shows what's exposed; "
@@ -1048,12 +1185,19 @@ class Installer:
 # --------------------------------------------------------------------------------------------------- connect
 
 
-def existing_token(cfg: dict[str, Any], system: str) -> str | None:
-    """The bearer token the servers use, without creating one."""
-    a = cfg["auth"]
-    token = resolve_secret(a.get("token_env"), a.get("keychain_service") if system == "mac" else None)
-    path = Path(a.get("token_file") or "~/.config/mcp-proxy/token").expanduser()
-    if not token and system != "mac" and path.exists():
+def existing_token(cfg: dict[str, Any], system: str, kind: str = "server") -> str | None:
+    """The token a server accepts, without creating one. kind: "server" (proxy or library) or "relay"."""
+    if kind == "relay":
+        r = cfg["relay"]
+        token = resolve_secret(r.get("token_env"), None)
+        path = Path(r.get("token_file") or "~/.config/mcp-proxy/relay-token").expanduser()
+    else:
+        a = cfg["auth"]
+        token = resolve_secret(a.get("token_env"), a.get("keychain_service") if system == "mac" else None)
+        path = Path(a.get("token_file") or "~/.config/mcp-proxy/token").expanduser()
+        if system == "mac":
+            return token
+    if not token and path.exists():
         token = path.read_text().strip() or None
     return token
 
@@ -1064,16 +1208,17 @@ def connect(config_path: Path | None = None, copy: bool = False, out: Callable[[
     cfg = inst.load_cfg()
     mode = MODES.get(state.get("mode") or "", MODES["both"])
     endpoints = state.get("endpoints") or endpoints_for(mode, cfg, None)
-    token = existing_token(cfg, inst.system)
+    tokens = {kind: existing_token(cfg, inst.system, kind) for kind in ("server", "relay")}
     if not state:
         out("(No install found; showing local defaults. Run ./install.sh to set things up.)\n")
     command = "mcp-proxy" if shutil.which("mcp-proxy") else inst.tilde(inst.project / "venv/bin/mcp-proxy")
-    out(connect_text(endpoints, token, command))
+    out(connect_text(endpoints, tokens, command))
+    token = tokens.get(endpoints[0].get("auth", "server"))
     if copy and token:
         for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
             if shutil.which(cmd[0]):
                 subprocess.run(cmd, input=token, text=True, check=False)
-                out("\nThe token is on the clipboard.")
+                out(f"\nThe token for {endpoints[0]['name']} is on the clipboard.")
                 break
         else:
             out("\nNo clipboard tool found (pbcopy, wl-copy, xclip or xsel).")
@@ -1083,7 +1228,7 @@ def main(args: Any) -> None:
     """Entry for `mcp-proxy install`."""
     if not args.yes and not sys.stdin.isatty():
         sys.exit("error: no terminal to ask questions on. Run it in a terminal, or pass --yes (with HCAI_KEY, "
-                 "MCP_PROXY_TOKEN and RELAY_UPSTREAM_URL set as needed).")
+                 "MCP_PROXY_UPSTREAM_TOKEN and RELAY_UPSTREAM_URL set as needed).")
     ui = UI(assume_yes=args.yes)
     inst = Installer(ui, config_path=args.config)
     try:

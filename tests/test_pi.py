@@ -77,7 +77,7 @@ async def test_memory_only_server(tmp_path, monkeypatch):
         assert "Saved as post" in out.content[0].text
 
     app = build_http_app(srv.mcp, cfg, "s3cret")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765") as c:
         assert (await c.post("/mcp")).status_code == 401
         assert (await c.get("/healthz")).status_code == 200
 
