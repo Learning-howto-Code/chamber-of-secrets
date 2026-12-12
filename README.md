@@ -25,6 +25,65 @@ cloud agent ──HTTPS + bearer──▶ Tailscale Funnel ──▶ relay on th
                               mac-messages · apple-calendar · spotify · music-vibes · bambu-printer
 ```
 
+## Install
+
+One command on macOS or Linux. It checks for git and Python 3.11+, clones the repo to `~/mcp_proxy`, builds the
+venv, then asks what this machine should run and walks through the keys:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Learning-howto-Code/mcp_proxy/main/install.sh | bash
+```
+
+From a clone, run `./install.sh` instead. Flags go after `bash -s --` when piping, e.g.
+`curl -fsSL .../install.sh | bash -s -- --mode library`.
+
+| Mode | Runs | Typical machine |
+|---|---|---|
+| `both` | proxy (`forward`) and the memory library in one server | a Mac that does everything |
+| `proxy` | just the proxy; the library lives elsewhere | the Mac, when a Pi holds the library |
+| `library` | just the memory library (`serve --memory-only`) | any always-on box |
+| `relay` | just the relay that queues requests while the Mac is offline | a Pi |
+| `library+relay` | the library and the relay | a Pi in front of the Mac |
+
+The installer asks for:
+
+- **Hack Club AI key** (every mode but `relay`). Get one at https://ai.hackclub.com/dashboard. It is checked with
+  one small request, then saved in the macOS keychain, or `~/.config/mcp-proxy/.env` (mode 0600) on Linux.
+  Input is hidden.
+- **Bearer token.** The proxy and library make one (keychain on macOS, `~/.config/mcp-proxy/token` on Linux).
+  The relay needs the **Mac's** token: run `~/mcp_proxy/venv/bin/python -m mcp_proxy token` on the Mac and
+  paste it. A library on a Pi can take the Mac's token too, so agents need only one.
+- **The Mac's proxy URL** (relay modes). Macs on your tailnet are suggested.
+- **Library folder and backup** (library modes): a private GitHub repo it creates with `gh`, a repo URL you
+  have, or local history only; and the time of the nightly backup (default 03:15).
+- **Ollama** (proxy modes): offers to download the local model if it's missing.
+- **Tailscale:** shows the `tailscale serve`/`funnel` commands for the mode and runs them if you say yes.
+  The Mac's proxy can be tailnet only (behind a relay) or public with Funnel.
+
+Then it installs the background services: launchd agents on macOS, systemd **user** units on Linux (it offers
+`sudo loginctl enable-linger $USER` so they start at boot without a login). It checks each one answers on
+`/healthz` and prints what agents need:
+
+```bash
+~/mcp_proxy/venv/bin/python -m mcp_proxy connect
+```
+
+That shows each URL, the token, a `claude mcp add --transport http ...` line for Claude Code, and a JSON block
+for other MCP clients (`--copy` puts the token on the clipboard).
+
+Rerun the installer any time to change modes or keys; services the new mode doesn't use are removed, and an
+existing config is backed up before it changes. Unattended: `--yes` takes every default and reads secrets from
+`HCAI_KEY`, `MCP_PROXY_TOKEN` and `RELAY_UPSTREAM_URL`. `--no-tailscale` leaves Tailscale alone.
+
+To remove the services (config, keys, token and library stay):
+
+```bash
+~/mcp_proxy/install.sh --uninstall
+```
+
+**Typical setup:** the Mac runs `proxy` with "tailnet only", and a Pi runs `library+relay` with Funnel. Agents
+then use `https://<pi>.<tailnet>.ts.net/mcp` (forward) and `https://<pi>.<tailnet>.ts.net:8443/mcp` (memory).
+
 ## When the Mac is offline
 
 The Mac can't answer when it is asleep, off or off the network, so agents connect to a small relay on a
@@ -54,23 +113,8 @@ On the Mac itself:
 - After the Mac wakes from sleep, the proxy checks every server connection and rebuilds the stale ones before
   the next request, instead of waiting for the 10-minute retry.
 
-Relay setup on the Pi (Python 3.11+):
-
-```bash
-git clone <this repo> ~/mcp_proxy && cd ~/mcp_proxy
-```
-
-```bash
-mkdir -p ~/.config/mcp-proxy && (umask 077; echo "MCP_PROXY_TOKEN=<the Mac's token>" > ~/.config/mcp-proxy/.env)
-```
-
-```bash
-./deploy/install-relay.sh
-```
-
-```bash
-tailscale funnel --bg 8766
-```
+To set it up, run the [installer](#install) on the Pi with mode `relay` (or `library+relay`) and on the Mac
+with `proxy` or `both`, choosing "tailnet only" there.
 
 The Pi must reach the Mac over the tailnet. If the Pi doesn't use MagicDNS (`tailscale set --accept-dns=true`),
 pin the Mac's name to its tailnet addresses (`tailscale ip <mac-name>`) in `/etc/hosts`:
@@ -79,18 +123,8 @@ pin the Mac's name to its tailnet addresses (`tailscale ip <mac-name>`) in `/etc
 echo "$(tailscale ip -4 <mac-name>) <mac-name>.<tailnet>.ts.net" | sudo tee -a /etc/hosts
 ```
 
-On the Mac, serve the proxy to the tailnet only (no Funnel):
-
-```bash
-tailscale funnel --https=443 off
-```
-
-```bash
-tailscale serve --bg 8765
-```
-
-Agents then use `https://<pi-name>.<tailnet>.ts.net/mcp` with the same bearer token. Relay settings are under
-`relay:` in the Pi's `~/.config/mcp-proxy/config.yaml`; `upstream_url` (the Mac's tailnet URL) is required:
+Agents then use `https://<pi-name>.<tailnet>.ts.net/mcp` with the Mac's bearer token. Relay settings are under
+`relay:` in the Pi's `~/.config/mcp-proxy/config.yaml`; the installer sets `upstream_url` (the Mac's tailnet URL):
 
 ```yaml
 relay:
@@ -194,11 +228,13 @@ dropped; anything still left over is reported back to the agent. Every change go
 the inbox and are filed once it's back, and recall falls back to keyword matching. Without a Hack Club key, posts
 and lookups are refused (the screen fails closed) rather than quietly running unscreened.
 
-**Set up the nightly backup.** Make an empty private repo (on GitHub, for example), then:
-
-```bash
-gh repo create memory-library --private
-```
+**The nightly backup.** The [installer](#install) sets this up in library modes: it can create a private GitHub
+repo with `gh` (and run `gh auth setup-git` so pushes need no SSH key), or use a repo URL you give it, and it
+installs a job that runs `memory sync` every night (03:15 unless you pick another time). Each run commits a dated
+snapshot only if something changed, then pushes, so the repo history has every version. The job has no
+ssh-agent, so for an SSH remote use a key without a passphrase (a deploy key with write access to that repo
+only), a key stored in the macOS keychain (`UseKeychain yes` in `~/.ssh/config`), or HTTPS with
+`gh auth setup-git`. By hand:
 
 ```bash
 venv/bin/python -m mcp_proxy memory init --remote git@github.com:<you>/memory-library.git
@@ -207,12 +243,6 @@ venv/bin/python -m mcp_proxy memory init --remote git@github.com:<you>/memory-li
 ```bash
 venv/bin/python -m mcp_proxy memory sync
 ```
-
-`./deploy/install.sh` installs `com.mcp-proxy.memory-sync`, which runs `memory sync` every night at 03:15
-(set `MEMORY_SYNC_HOUR` / `MEMORY_SYNC_MINUTE` before running it to change that). Each run commits a dated
-snapshot only if something changed, then pushes, so the repo history has every version. A launchd job has no
-ssh-agent, so use an SSH key without a passphrase, a key stored in the macOS keychain (`UseKeychain yes` in
-`~/.ssh/config`), or HTTPS with `gh auth setup-git`.
 
 **CLI**
 
@@ -241,64 +271,24 @@ cloud agent ─┬─▶ https://<pi>.<tailnet>.ts.net/mcp       forward, get_re
              └─▶ https://<pi>.<tailnet>.ts.net:8443/mcp  memory_*             (Pi: library + nightly git push)
 ```
 
-On the Pi (Raspberry Pi OS 64-bit, Python 3.11 or newer), clone this repo and run the installer. It makes the
-venv, copies `deploy/pi/config.yaml` to `~/.config/mcp-proxy/config.yaml`, creates the bearer token, and enables
-`mcp-memory.service` and the nightly `mcp-memory-sync.timer` (03:15, or `MEMORY_SYNC_HOUR`/`MEMORY_SYNC_MINUTE`):
+On the Pi (Raspberry Pi OS 64-bit, Python 3.11 or newer), run the [installer](#install) and pick
+`library+relay`:
 
 ```bash
-git clone git@github.com:Learning-howto-Code/mcp_proxy.git ~/mcp_proxy && cd ~/mcp_proxy
+curl -fsSL https://raw.githubusercontent.com/Learning-howto-Code/mcp_proxy/main/install.sh | bash -s -- --mode library+relay
 ```
 
-```bash
-mkdir -p ~/.config/mcp-proxy
-```
+It asks for the Hack Club key, the Mac's token (so both servers accept the same one), the Mac's tailnet URL,
+and where the library's git repo is. If the library already has a private repo, give its URL: the installer
+clones it into an empty library folder. It then runs `tailscale funnel --bg 8766` for the relay and
+`tailscale funnel --bg --https=8443 8765` for the library (443 is the relay's).
 
-```bash
-micro ~/.config/mcp-proxy/.env
-```
+If you used the old `deploy/pi/install.sh`, the installer finds its `mcp-memory` system services and offers to
+remove them, since they hold the same port. Logs: `journalctl --user -u mcp-proxy -f`,
+`journalctl --user -u mcp-proxy-relay -f` and `journalctl --user -u mcp-proxy-memory-sync`.
 
-Put `HCAI_KEY=...` in that file (and `MCP_PROXY_TOKEN=...` if the relay runs here too, so both servers take the
-Mac's token), then:
-
-```bash
-./deploy/pi/install.sh
-```
-
-Bring the library over. If it already has a private repo, clone that; otherwise start fresh with
-`memory init --remote <url>`:
-
-```bash
-git clone git@github.com:<you>/memory-library.git ~/memory-library
-```
-
-If the relay runs on the Pi too, add its section to `~/.config/mcp-proxy/config.yaml`:
-
-```yaml
-relay:
-  upstream_url: https://<mac-name>.<tailnet>.ts.net/mcp
-```
-
-Expose the library on Funnel port 8443 (443 is the relay's) and get the token for the cloud agent:
-
-```bash
-tailscale funnel --bg --https=8443 8765
-```
-
-```bash
-venv/bin/python -m mcp_proxy token
-```
-
-The token is stored in `~/.config/mcp-proxy/token` (mode 0600), since Linux has no keychain. The nightly push
-runs as your user with no ssh-agent. A [deploy key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys)
-without a passphrase works, with write access to the memory repo only. Logs: `journalctl -u mcp-memory -f` and
-`journalctl -u mcp-memory-sync`.
-
-**On the Mac**, turn its own library off so there's only one: set `memory.enabled: false` in
-`~/.config/mcp-proxy/config.yaml`, and reinstall without the Mac sync job:
-
-```bash
-MEMORY_SYNC=0 ./deploy/install.sh
-```
+**On the Mac**, rerun the installer with mode `proxy` so there's only one library. That sets
+`memory.enabled: false` and removes the Mac's nightly sync job.
 
 ## Blocked tools
 
@@ -311,24 +301,29 @@ tools:
   allow: ["mac-messages__tool_send_message"]
 ```
 
-## Setup
+## Manual setup (development)
 
-```bash
-ollama pull qwen3.5:4b
-```
+The [installer](#install) does all of this. To run from a clone by hand:
 
 ```bash
 python3 -m venv venv && venv/bin/pip install -e ".[dev]"
 ```
 
 ```bash
+ollama pull qwen3.5:4b
+```
+
+```bash
 mkdir -p ~/.config/mcp-proxy && cp config.example.yaml ~/.config/mcp-proxy/config.yaml
 ```
 
-Put the Hack Club key (from https://ai.hackclub.com/dashboard) in `.env` at the project root as
-`HCAI_KEY=...`. The file is gitignored, and the proxy loads it at startup without overriding variables that are
-already set. `~/.config/mcp-proxy/.env` works too. As another option, store the key in the keychain; the prompt
-keeps it out of shell history:
+```bash
+micro ~/.config/mcp-proxy/.env
+```
+
+Put the Hack Club key (from https://ai.hackclub.com/dashboard) in that file as `HCAI_KEY=...`. A `.env` at the
+project root works too (it's gitignored). The proxy loads them at startup without overriding variables that are
+already set. On macOS you can use the keychain instead; the prompt keeps the key out of shell history:
 
 ```bash
 security add-generic-password -U -s mcp-proxy-hackclub -a mcp-proxy -w
@@ -344,28 +339,15 @@ venv/bin/python -m mcp_proxy list
 venv/bin/python -m mcp_proxy ask "what's on my calendar tomorrow?"
 ```
 
-Run it as a background service (launchd). On first start it creates a bearer token in the keychain:
+Run a server in the foreground (it makes a bearer token on first start; `mcp-proxy token` prints it):
 
 ```bash
-./deploy/install.sh
+venv/bin/python -m mcp_proxy serve --http
 ```
-
-```bash
-venv/bin/python -m mcp_proxy token
-```
-
-Expose it to your tailnet, and put the relay on a Pi in front of it (see "When the Mac is offline"):
-
-```bash
-tailscale serve --bg 8765
-```
-
-Then point the cloud agent at the relay, `https://<pi-name>.<tailnet>.ts.net/mcp`, with the header
-`Authorization: Bearer <token>`.
 
 **macOS permissions:** under launchd, `mac-messages` needs Full Disk Access. Grant it to
-`venv/bin/python`'s real binary (`readlink -f venv/bin/python`) in System Settings → Privacy & Security.
-Spotify tools need the Spotify desktop app installed.
+`venv/bin/python`'s real binary (`readlink -f venv/bin/python`) in System Settings → Privacy & Security. The
+installer prints this path and offers to open the page. Spotify tools need the Spotify desktop app installed.
 
 ## Local use over stdio
 
@@ -381,16 +363,19 @@ The proxy skips any server named `mcp-proxy` during discovery, so it never conne
   this proxy, which then calls Hack Club, may break those rules. Check with Hack Club first. To use only the
   local model, set `backends.hackclub.enabled: false`.
 - With Funnel on (on the Pi), the endpoint is reachable from the public internet. The bearer token is the only thing
-  protecting it. Keep the token secret, and rotate it by deleting the keychain item and restarting.
+  protecting it. Keep the token secret. To rotate it, rerun the installer and answer no to keeping the token.
 - `qwen3.5:4b` is small. Requests with many steps, or servers with many tools (bambu has 75), may go wrong.
   Pass `server` to `forward` to narrow the choice, or set a bigger local model.
 - Images in tool results (for example printer camera snapshots) are replaced with a placeholder.
 
 ## Logs
 
-- Proxy log: `~/Library/Logs/mcp-proxy/proxy.log`
-- Each stdio server's stderr: `~/Library/Logs/mcp-proxy/<server>.stderr.log`
-- Nightly memory sync: `~/Library/Logs/mcp-proxy/memory-sync.log`
+| | macOS | Linux |
+|---|---|---|
+| Proxy or library server | `~/Library/Logs/mcp-proxy/proxy.log` | `journalctl --user -u mcp-proxy -f` |
+| Relay | `~/Library/Logs/mcp-proxy/relay.log` | `journalctl --user -u mcp-proxy-relay -f` |
+| Nightly memory sync | `~/Library/Logs/mcp-proxy/memory-sync.log` | `journalctl --user -u mcp-proxy-memory-sync` |
+| Each stdio server's stderr | `~/Library/Logs/mcp-proxy/<server>.stderr.log` | `~/.local/state/mcp-proxy/logs/<server>.stderr.log` |
 
 ## Tests
 

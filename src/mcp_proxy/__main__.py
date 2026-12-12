@@ -1,4 +1,4 @@
-"""CLI: `python -m mcp_proxy serve|list|ask|token|memory`."""
+"""CLI: `python -m mcp_proxy serve|list|ask|token|memory|install|connect`."""
 
 from __future__ import annotations
 
@@ -112,6 +112,19 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("list", help="show discovered servers, status and routing")
     sub.add_parser("token", help="print the HTTP bearer token (creates one if missing)")
 
+    from .installer import MODE_NAMES
+
+    inst = sub.add_parser("install", help="guided setup: keys, config, background services and Tailscale")
+    inst.add_argument("--mode", choices=MODE_NAMES, help="what this machine runs (asked if left out)")
+    inst.add_argument("-y", "--yes", action="store_true",
+                      help="take every default without asking; secrets come from HCAI_KEY, MCP_PROXY_TOKEN "
+                           "and RELAY_UPSTREAM_URL")
+    inst.add_argument("--no-tailscale", action="store_true", help="leave Tailscale alone")
+    inst.add_argument("--uninstall", action="store_true",
+                      help="stop and remove the background services (keeps config, keys and the library)")
+    conn = sub.add_parser("connect", help="print the URL, bearer token and MCP config for your agents")
+    conn.add_argument("--copy", action="store_true", help="also put the token on the clipboard")
+
     ask = sub.add_parser("ask", help="run one request through the worker and print the result")
     ask.add_argument("request")
     ask.add_argument("--server", help="skip routing; comma-separated server names")
@@ -135,6 +148,16 @@ def main(argv: list[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
+    if args.cmd in ("install", "connect"):
+        from . import installer
+
+        if not args.verbose:  # the wizard says what it does; keep library log lines out of its way
+            logging.getLogger().setLevel(logging.ERROR)
+        if args.cmd == "install":
+            installer.main(args)
+        else:
+            installer.connect(args.config, copy=args.copy)
+        return
     cfg = load_config(args.config)
 
     if args.cmd == "relay":

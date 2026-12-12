@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import re
+import sys
 import time
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -19,7 +21,9 @@ from .discovery import ServerSpec, augmented_path
 
 log = logging.getLogger(__name__)
 
-LOG_DIR = Path.home() / "Library" / "Logs" / "mcp-proxy"
+# Each stdio server's stderr goes here: ~/Library/Logs on macOS, the XDG state folder on Linux.
+LOG_DIR = (Path.home() / "Library" / "Logs" / "mcp-proxy" if sys.platform == "darwin"
+           else Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "mcp-proxy" / "logs")
 RECONNECT_BACKOFF = 30.0
 CLIENT_INFO = Implementation(name="mcp-proxy", version="0.1.0")
 
