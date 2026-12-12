@@ -198,6 +198,9 @@ class Answers:
 
 def make(tmp_path, answers, run, system="linux"):
     home = tmp_path / "home"
+    venv_bin = tmp_path / "proj/venv/bin"
+    venv_bin.mkdir(parents=True, exist_ok=True)
+    (venv_bin / "mcp-proxy").touch()
     conf = home / ".config/mcp-proxy"
     conf.mkdir(parents=True)
     # Point the token file inside the test home; the installer keeps keys it didn't set.
@@ -240,6 +243,10 @@ def test_library_install_on_linux(tmp_path, monkeypatch):
     assert state["endpoints"][0]["url"] == "http://127.0.0.1:8765/mcp"
     joined = "\n".join(out)
     assert token in joined and "claude mcp add --transport http memory-library" in joined
+    # `mcp-proxy` is linked into ~/.local/bin (not on PATH here, so the full path is shown)
+    link = inst.home / ".local/bin/mcp-proxy"
+    assert link.is_symlink() and os.readlink(link) == str(tmp_path / "proj/venv/bin/mcp-proxy")
+    assert "Show this again any time with: " + str(tmp_path / "proj/venv/bin/mcp-proxy") + " connect" in joined
     # The Hack Club key from the environment was kept and never written anywhere
     assert any("Keep it?" in p for p in answers.prompts)
     assert not (conf / ".env").exists()
@@ -321,8 +328,11 @@ def test_uninstall_removes_services_and_keeps_config(tmp_path):
     for name in ("mcp-proxy.service", "mcp-proxy-relay.service"):
         (units / name).write_text("x")
     (conf / "install.json").write_text("{}")
+    link = inst.home / ".local/bin/mcp-proxy"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(tmp_path / "proj/venv/bin/mcp-proxy")
     inst.uninstall()
-    assert not list(units.iterdir())
+    assert not list(units.iterdir()) and not link.is_symlink()
     assert (conf / "config.yaml").exists() and not (conf / "install.json").exists()
 
 

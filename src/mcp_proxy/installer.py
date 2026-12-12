@@ -283,7 +283,7 @@ def tailscale_commands(mode: Mode, cfg: dict[str, Any], exposure: str = "public"
     return [["funnel", "--bg", rport], ["funnel", "--bg", "--https=8443", sport]]
 
 
-def connect_text(endpoints: list[dict[str, str]], token: str | None) -> str:
+def connect_text(endpoints: list[dict[str, str]], token: str | None, command: str = "mcp-proxy") -> str:
     tok = token or "<token>"
     width = max(len(e["name"]) for e in endpoints) + 2
     lines = ["Connect your agents", "-------------------"]
@@ -301,7 +301,7 @@ def connect_text(endpoints: list[dict[str, str]], token: str | None) -> str:
     servers = {e["name"]: {"type": "http", "url": e["url"], "headers": {"Authorization": f"Bearer {tok}"}}
                for e in endpoints}
     lines += ["", "Other MCP clients (JSON config):", json.dumps({"mcpServers": servers}, indent=2), "",
-              "Show this again any time with: mcp-proxy connect"]
+              f"Show this again any time with: {command} connect"]
     return "\n".join(lines)
 
 
@@ -951,6 +951,21 @@ class Installer:
             self.ui.ok(f"{'serving on your tailnet' if exposure == 'tailnet' else 'public'} as {host}")
         return endpoints_for(mode, cfg, host, exposure)
 
+    def link_command(self) -> str:
+        """Link `mcp-proxy` into ~/.local/bin. Returns how to run it (bare name only if that folder is on PATH)."""
+        target = self.project / "venv/bin/mcp-proxy"
+        link = self.home / ".local/bin/mcp-proxy"
+        full = self.tilde(target)
+        if not target.exists() or (link.exists() and not link.is_symlink()):
+            return full  # not installed yet, or someone else's file: leave it
+        try:
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.unlink(missing_ok=True)
+            link.symlink_to(target)
+        except OSError:
+            return full
+        return "mcp-proxy" if str(link.parent) in os.environ.get("PATH", "").split(os.pathsep) else full
+
     def full_disk_access(self) -> None:
         real = os.path.realpath(self.project / "venv/bin/python")
         self.ui.step("macOS permission for Messages")
@@ -999,9 +1014,12 @@ class Installer:
             "updated": datetime.now().isoformat(timespec="seconds"),
         }, indent=2) + "\n")
 
+        command = self.link_command()
         self.ui.title("Done")
-        for line in connect_text(endpoints, token).splitlines():
+        for line in connect_text(endpoints, token, command).splitlines():
             self.ui.say(line)
+        if command != "mcp-proxy" and (self.home / ".local/bin/mcp-proxy").is_symlink():
+            self.ui.say("(Add ~/.local/bin to your PATH to type just `mcp-proxy`.)")
         self.ui.say()
         self.ui.say("Logs:")
         for piece in mode.pieces:
@@ -1010,6 +1028,9 @@ class Installer:
     def uninstall(self) -> None:
         self.ui.title("Removing the mcp-proxy services")
         removed = [p for p in PIECES if self.services.remove(p)]
+        link = self.home / ".local/bin/mcp-proxy"
+        if link.is_symlink() and Path(os.readlink(link)) == self.project / "venv/bin/mcp-proxy":
+            link.unlink()
         self.cleanup_legacy()
         self.ui.ok(f"removed: {', '.join(removed)}" if removed else "no services were installed")
         self.state_path.unlink(missing_ok=True)
@@ -1046,7 +1067,8 @@ def connect(config_path: Path | None = None, copy: bool = False, out: Callable[[
     token = existing_token(cfg, inst.system)
     if not state:
         out("(No install found; showing local defaults. Run ./install.sh to set things up.)\n")
-    out(connect_text(endpoints, token))
+    command = "mcp-proxy" if shutil.which("mcp-proxy") else inst.tilde(inst.project / "venv/bin/mcp-proxy")
+    out(connect_text(endpoints, token, command))
     if copy and token:
         for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
             if shutil.which(cmd[0]):
