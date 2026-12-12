@@ -42,7 +42,7 @@ else
   PROJECT="${MCP_PROXY_DIR:-$HOME/mcp_proxy}"
   if [ -d "$PROJECT/.git" ]; then
     say "Updating $PROJECT"
-    git -C "$PROJECT" pull --ff-only || say "Could not update it (local changes?); using the code as it is."
+    git -C "$PROJECT" pull --ff-only --quiet || say "Could not update it (local changes?); using the code as it is."
   elif [ -e "$PROJECT" ] && [ -n "$(ls -A "$PROJECT" 2>/dev/null)" ]; then
     die "$PROJECT already exists and isn't a clone of mcp_proxy. Set MCP_PROXY_DIR to another folder."
   else
@@ -80,9 +80,15 @@ if [ ! -x venv/bin/python ]; then
     die "Could not create a virtualenv. On Debian, Ubuntu or Raspberry Pi OS: sudo apt install python3-venv"
   fi
 fi
-say "Installing Python packages (the first run takes a minute)"
-venv/bin/python -m pip install --quiet --disable-pip-version-check --upgrade pip
-venv/bin/python -m pip install --quiet --disable-pip-version-check -e .
+case " $* " in
+  *" --uninstall "*) uninstalling=1 ;;
+  *) uninstalling=0 ;;
+esac
+if [ "$uninstalling" = 0 ] || ! venv/bin/python -c 'import mcp_proxy.installer' >/dev/null 2>&1; then
+  say "Installing Python packages (the first run takes a minute)"
+  venv/bin/python -m pip install --quiet --disable-pip-version-check --upgrade pip
+  venv/bin/python -m pip install --quiet --disable-pip-version-check -e .
+fi
 
 # ---- hand over to the setup wizard. Piped from curl, stdin is this script, so questions read the terminal.
 if [ -t 0 ]; then
