@@ -12,8 +12,10 @@ import shutil
 import subprocess
 import sys
 import time
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -38,10 +40,11 @@ WAKE_GAP_SECONDS = 30  # wall clock moved this much more than the monotonic cloc
 FORWARD_INTRO = """Run a task on the user's Mac using its local MCP tools. Describe what you want in plain language \
 (e.g. "what song is playing on Spotify", "list my calendar events tomorrow"). A worker model on the Mac picks and \
 calls the tools, then returns its answer plus the raw tool outputs. Optionally pass `server` (a name below, or \
-several comma-separated) to skip routing. Private servers run only on a local model; requests that need them never \
-leave the Mac. Tools marked (disabled) are blocked by the proxy's policy. Every request is first screened for prompt \
-injection; requests that look like injection (rule overrides, authority claims, sending data to third parties) are \
-refused. Contact details in private message output are redacted.
+several comma-separated) to skip routing. Private servers run only on a local model: their tools and tool output \
+never leave the Mac. Every request's text is first sent to Hack Club AI to be screened for prompt injection; requests \
+that look like injection (rule overrides, authority claims, sending data to third parties) are refused. Tools marked \
+(disabled) are blocked by the proxy's policy. Once a private server's output has been read, only look-up tools stay \
+available for the rest of that request. Contact details in private message output are redacted.
 
 Available servers and tools:"""
 
@@ -54,7 +57,7 @@ def build_description(pool: UpstreamPool, policy: Policy) -> str:
         if not up.tools:
             lines.append(f"  (no tools: {up.error or 'not connected'})")
         for t in up.tools:
-            flag = "" if policy.tool_allowed(name, t.name) else " (disabled)"
+            flag = "" if policy.tool_allowed(name, t.name, t.destructive_hint) else " (disabled)"
             summary = f" — {t.summary}" if t.summary else ""
             lines.append(f"  - {t.name}{flag}{summary}")
     return "\n".join(lines)
@@ -203,15 +206,21 @@ class MemoryServer:
         await _serve_http(self.mcp, self.cfg, token, self.start_background)
 
 
-def build_http_app(mcp: MCPServer, cfg: dict[str, Any], token: str | None) -> Any:
+def build_http_app(mcp: MCPServer, cfg: dict[str, Any], token: str | None, path: str | None = None) -> Any:
+    """The MCP app behind HostGuard (DNS rebinding), then BearerAuth and RateLimit when there is a token.
+
+    The rate limit sits inside auth, so requests without the token cannot use up the budget."""
     scfg = cfg["server"]
     app = mcp.streamable_http_app(
-        streamable_http_path=scfg["path"],
+        streamable_http_path=path or scfg["path"],
         host=scfg["host"],
-        # Funnel rewrites Host to the public *.ts.net name; the bearer token is the gate instead.
+        max_request_body_size=int(scfg.get("max_body_bytes") or 1024 * 1024),
+        # Host and Origin are checked by HostGuard instead, which understands wildcards such as *.ts.net.
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
-    return BearerAuth(app, token) if token else app
+    if token:
+        app = BearerAuth(RateLimit(app, int(scfg.get("rate_limit_per_minute") or 0)), token)
+    return HostGuard(app, allowed_hosts(cfg, local_only=not token))
 
 
 async def _serve_http(mcp: MCPServer, cfg: dict[str, Any], token: str | None, start_background: Any) -> None:
@@ -253,6 +262,88 @@ class KeepAwake:
             with contextlib.suppress(Exception):
                 self.proc.wait(timeout=2)
             self.proc = None
+
+
+LOCAL_HOST_NAMES = ["127.0.0.1", "localhost", "[::1]", "::1"]
+
+
+def allowed_hosts(cfg: dict[str, Any], local_only: bool = False) -> list[str]:
+    """Host names the HTTP server answers to. Without a token (--no-auth) only localhost, whatever the config."""
+    if local_only:
+        return list(LOCAL_HOST_NAMES)
+    extra = (cfg.get("server") or {}).get("allowed_hosts") or []
+    return list(LOCAL_HOST_NAMES) + [str(h).lower() for h in extra]
+
+
+def _host_name(value: str) -> str:
+    """"Name:port" or "[v6]:port" -> name, lowercased."""
+    value = value.strip().lower()
+    if value.startswith("["):
+        return value[: value.find("]") + 1] if "]" in value else value
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+class HostGuard:
+    """ASGI wrapper against DNS rebinding: the Host header, and the Origin header when a browser sends one, must
+    name an allowed host (globs such as "*.ts.net" are fine). A page on evil.example that rebinds its name to
+    127.0.0.1 still sends Host: evil.example, so it is turned away before it reaches auth or the tools."""
+
+    def __init__(self, app: Any, hosts: list[str]):
+        self.app = app
+        self.hosts = [h.lower() for h in hosts]
+
+    def allowed(self, host: str) -> bool:
+        name = _host_name(host)
+        return bool(name) and any(fnmatchcase(name, pattern) for pattern in self.hosts)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope.get("headers") or [])
+        host = headers.get(b"host", b"").decode("latin-1")
+        if not self.allowed(host):
+            log.warning("refused request for host %r", host[:100])
+            await _respond(send, 421, b'{"error":"host not allowed"}')
+            return
+        origin = headers.get(b"origin", b"").decode("latin-1")
+        if origin and not self.allowed(urlsplit(origin).netloc):
+            log.warning("refused request from origin %r", origin[:100])
+            await _respond(send, 403, b'{"error":"origin not allowed"}')
+            return
+        await self.app(scope, receive, send)
+
+
+class RateLimit:
+    """ASGI wrapper: at most `per_minute` authenticated HTTP requests a minute (token bucket), then 429.
+
+    Every client shares the one bearer token, so this caps total spend on Hack Club AI if the token leaks.
+    0 turns it off. /healthz is not counted.
+    """
+
+    def __init__(self, app: Any, per_minute: int, clock: Any = time.monotonic):
+        self.app = app
+        self.capacity = float(per_minute)
+        self.tokens = float(per_minute)
+        self.clock = clock
+        self.last = clock()
+
+    def take(self) -> bool:
+        if self.capacity <= 0:
+            return True
+        now = self.clock()
+        self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.capacity / 60)
+        self.last = now
+        if self.tokens < 1:
+            return False
+        self.tokens -= 1
+        return True
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or scope.get("path") == "/healthz" or self.take():
+            await self.app(scope, receive, send)
+            return
+        await _respond(send, 429, b'{"error":"rate limited"}', [(b"retry-after", b"10")])
 
 
 class BearerAuth:
@@ -314,7 +405,7 @@ def ensure_token(cfg: dict[str, Any]) -> str:
     return token
 
 
-def file_token(path: Path) -> str:
+def file_token(path: Path, show: str = "mcp-proxy token") -> str:
     """Read the bearer token from `path`, creating it (mode 0600) on first use. For Linux, which has no keychain."""
     if path.exists():
         token = path.read_text().strip()
@@ -326,5 +417,5 @@ def file_token(path: Path) -> str:
     with os.fdopen(fd, "w") as f:
         f.write(token + "\n")
     os.chmod(path, 0o600)
-    log.warning("generated a new bearer token in %s (print it with: mcp-proxy token)", path)
+    log.warning("generated a new bearer token in %s (print it with: %s)", path, show)
     return token

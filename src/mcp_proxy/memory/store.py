@@ -314,13 +314,20 @@ class Library:
         atomic_write(self.root / doc.path, doc.render())
 
     def read_text(self, path: str) -> str:
-        """Raw text of INDEX.md, README.md or a topic file. Rejects anything outside the library."""
+        """Raw text of INDEX.md, README.md or a topic file.
+
+        Only those: the intake log and the inbox hold raw posts, including ones the injection screen blocked, so they
+        are never served. Anything outside the library is refused too.
+        """
         rel = (path or INDEX).strip().lstrip("/")
         if rel.upper() == INDEX:
             rel = INDEX
         target = (self.root / rel).resolve()
         if self.root.resolve() not in target.parents or target.suffix != ".md":
             raise LibraryError(f"{path!r} is not a file in the library")
+        rel = target.relative_to(self.root.resolve()).as_posix()
+        if rel not in RESERVED and rel not in self.topic_paths():
+            raise LibraryError(f"{path!r} is not a topic file; call memory_read with no path to see the index")
         if not target.is_file():
             raise LibraryError(f"no file {rel!r}; call memory_read with no path to see the index")
         return target.read_text(encoding="utf-8")

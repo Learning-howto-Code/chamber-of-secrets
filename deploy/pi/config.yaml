@@ -10,8 +10,9 @@ server:
   name: memory-library
 
 auth:
-  token_env: MCP_PROXY_TOKEN
-  token_file: ~/.config/mcp-proxy/token   # created on first start, mode 0600
+  # The library's own token, never the Mac's (the server refuses to start with the Mac's token).
+  token_env: MCP_MEMORY_TOKEN
+  token_file: ~/.config/mcp-proxy/token   # created on first start, mode 0600; print it with: mcp-proxy token
 
 backends:
   hackclub:

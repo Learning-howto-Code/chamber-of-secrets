@@ -44,6 +44,7 @@ class ChatReply:
     content: str
     tool_calls: list[ToolCall] = field(default_factory=list)
     message: dict[str, Any] = field(default_factory=dict)  # assistant message to append to history
+    truncated: bool = False  # the reply hit the output-token cap, so its end is missing
 
 
 def strip_think(text: str | None) -> str:
@@ -61,6 +62,7 @@ class ChatBackend:
         timeout: float = 120,
         transport: httpx.AsyncBaseTransport | None = None,
         max_tokens: int | None = None,
+        reasoning: bool | None = None,
     ):
         self.name = name
         self.base_url = base_url.rstrip("/")
@@ -72,6 +74,9 @@ class ChatBackend:
         # Hack Club AI checks a request against the spending limit using its worst-case cost, which without
         # max_tokens is the model's full output length; a cap keeps pricier models from failing with HTTP 402.
         self.max_tokens = int(max_tokens) if max_tokens else None
+        # None leaves it to the model. False turns thinking off: thinking counts toward max_tokens, so on a long
+        # structured answer it can use up the cap and leave the reply cut off or empty.
+        self.reasoning = reasoning
         if private:
             assert_local(base_url, model)
 
@@ -97,6 +102,8 @@ class ChatBackend:
             body["response_format"] = {"type": "json_object"}
         if self.max_tokens:
             body["max_tokens"] = self.max_tokens
+        if self.reasoning is not None:
+            body["reasoning"] = {"enabled": self.reasoning}
         async with self._client() as client:
             resp = await client.post(f"{self.base_url}/chat/completions", json=body)
         if resp.status_code >= 400:
@@ -132,21 +139,25 @@ class ChatBackend:
                 {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.raw_arguments or "{}"}}
                 for c in calls
             ]
-        return ChatReply(content=strip_think(msg.get("content")), tool_calls=calls, message=assistant)
+        return ChatReply(content=strip_think(msg.get("content")), tool_calls=calls, message=assistant,
+                         truncated=choice.get("finish_reason") == "length")
 
     async def chat_with_retry(self, *args: Any, **kwargs: Any) -> ChatReply:
         """One retry on 429/5xx when the wait is short."""
         try:
-            return await self.chat(*args, **kwargs)
-        except BackendError as exc:
-            if exc.status == 429 or (exc.status or 0) >= 500:
+            try:
+                return await self.chat(*args, **kwargs)
+            except BackendError as exc:
+                if exc.status != 429 and (exc.status or 0) < 500:
+                    raise
                 wait = min(exc.retry_after or 2.0, 10.0)
                 log.info("%s: HTTP %s, retrying in %.0fs", self.name, exc.status, wait)
                 await asyncio.sleep(wait)
                 return await self.chat(*args, **kwargs)
-            raise
+        except httpx.TimeoutException as exc:  # str(exc) is usually empty
+            raise BackendError(f"{self.name} timed out after {self.timeout:.0f}s") from exc
         except httpx.HTTPError as exc:
-            raise BackendError(f"{self.name} request failed: {exc}") from exc
+            raise BackendError(f"{self.name} request failed: {exc or type(exc).__name__}") from exc
 
 
 def assert_local(base_url: str, model: str) -> None:

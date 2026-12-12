@@ -9,3 +9,16 @@ Type=oneshot
 User=__USER__
 WorkingDirectory=__PROJECT__
 ExecStart=__PROJECT__/venv/bin/python -m mcp_proxy memory sync
+# Sandboxing: the OS is read-only except the user's home (library, token, git), /tmp is private.
+NoNewPrivileges=yes
+UMask=0077
+ProtectSystem=strict
+ReadWritePaths=__HOME__
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

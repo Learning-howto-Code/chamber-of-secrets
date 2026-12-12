@@ -5,6 +5,9 @@ server:
   host: 127.0.0.1      # keep on localhost; Tailscale Funnel does the public exposure
   port: 8765
   path: /mcp
+  allowed_hosts: ["*.ts.net"]   # Host names answered besides localhost (stops DNS rebinding); globs are fine
+  rate_limit_per_minute: 120    # authenticated HTTP requests a minute, all clients together; 0 = off
+  max_body_bytes: 1048576
 
 auth:
   token_env: MCP_PROXY_TOKEN          # env var checked first
@@ -42,6 +45,7 @@ tools:
   # Setting `deny` replaces the whole default list, so copy it from config.py if you only want to tweak it.
   allow: []
   # allow: ["mac-messages__tool_send_message"]
+  deny_destructive: true   # tools the server itself marks destructive are off unless in `allow`
 
 backends:
   ollama:
@@ -49,7 +53,7 @@ backends:
     model: qwen3.5:4b  # must be a local model; "-cloud" models are refused
     router_model: null # model that picks servers; defaults to `model`
   hackclub:
-    enabled: true
+    enabled: true                  # false: no Hack Club worker. Screening still uses the key (see `screening`)
     base_url: https://ai.hackclub.com/proxy/v1
     model: deepseek/deepseek-v4-pro
     api_key_env: HCAI_KEY          # read from env or the project .env
@@ -62,6 +66,7 @@ worker:
   connect_timeout: 45
   max_output_chars_per_call: 4000
   max_output_chars_total: 20000
+  max_request_chars: 8000   # longer forward requests are refused
 
 memory:
   # On the Mac, set enabled: false if the library runs on the Pi (see deploy/pi/), so there is only one library.
@@ -70,9 +75,13 @@ memory:
   enabled: true
   path: ~/memory-library
   inbox_scan_seconds: 60     # how often the server re-checks the inbox for posts it could not file yet
+  wait_seconds: 40           # longest memory_post(wait: true) waits before answering "still filing"
+  max_post_chars: 32000      # longer posts are refused
+  max_query_chars: 1000
   librarian:
     backend: hackclub        # Hack Club AI, so the librarian also runs on the Pi; ollama runs it on this Mac
     model: null              # defaults to the backend's model
+    reasoning: false         # no thinking before the answer: faster, and it can't use up the output-token cap
     max_attempts: 3          # unusable replies before a post moves to _inbox/failed/
   recall:
     max_files: 6
@@ -89,3 +98,11 @@ memory:
     branch: main
     author_name: Librarian
     author_email: librarian@mcp-proxy.local
+
+# Only for `mcp-proxy relay` (on the Pi). Cloud agents get the relay's own token, never the Mac's.
+# relay:
+#   upstream_url: https://<mac-name>.<tailnet>.ts.net/mcp
+#   upstream_token_env: MCP_PROXY_UPSTREAM_TOKEN   # the Mac's token, sent upstream
+#   token_env: MCP_RELAY_TOKEN                     # token agents use; else token_file (created on first start)
+#   token_file: ~/.config/mcp-proxy/relay-token
+#   keep_days: 2                                   # finished jobs are deleted after this

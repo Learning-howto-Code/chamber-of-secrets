@@ -46,8 +46,20 @@ DEFAULT_DENY = [
 ALWAYS_LOCAL = ["mac-messages"]
 
 DEFAULTS: dict[str, Any] = {
-    "server": {"host": "127.0.0.1", "port": 8765, "path": "/mcp", "name": "mcp-proxy"},
-    # Token lookup: env var, then the macOS keychain; on Linux (the Pi) a 0600 file instead of the keychain.
+    "server": {
+        "host": "127.0.0.1",
+        "port": 8765,
+        "path": "/mcp",
+        "name": "mcp-proxy",
+        # Host names (globs) the HTTP server answers to, on top of localhost. Anything else gets 421, which stops
+        # DNS rebinding from a web page. Tailscale serve and Funnel send the machine's *.ts.net name.
+        "allowed_hosts": ["*.ts.net"],
+        "max_body_bytes": 1024 * 1024,
+        # Authenticated HTTP requests per minute, shared by every client (one tool call is a few requests).
+        # Caps what a leaked token can spend. 0 turns it off.
+        "rate_limit_per_minute": 120,
+    },
+    # Token this server accepts. Lookup: env var, then the macOS keychain; on Linux (the Pi) a 0600 file instead.
     "auth": {"token_env": "MCP_PROXY_TOKEN", "keychain_service": "mcp-proxy-token",
              "token_file": "~/.config/mcp-proxy/token"},
     "discovery": {
@@ -62,7 +74,8 @@ DEFAULTS: dict[str, Any] = {
         "public": ["spotify*", "music-vibes", "bambu-printer"],
         "default": "private",
     },
-    "tools": {"deny": DEFAULT_DENY, "allow": []},
+    # deny_destructive: tools whose server marks them destructive (MCP destructiveHint) are off unless allowed.
+    "tools": {"deny": DEFAULT_DENY, "allow": [], "deny_destructive": True},
     "backends": {
         "ollama": {
             "base_url": "http://localhost:11434/v1",
@@ -90,6 +103,11 @@ DEFAULTS: dict[str, Any] = {
     # Settings for `mcp-proxy relay`, the always-on relay that runs on another machine (a Raspberry Pi).
     "relay": {
         "upstream_url": None,  # the Mac proxy's tailnet URL, e.g. https://<mac-name>.<tailnet>.ts.net/mcp
+        # Two different tokens: the one cloud agents give the relay, and the Mac's own token, which only the relay
+        # holds. A leaked relay token then cannot reach the Mac directly or the memory library.
+        "token_env": "MCP_RELAY_TOKEN",  # token the relay accepts; else read from (or created in) token_file
+        "token_file": "~/.config/mcp-proxy/relay-token",
+        "upstream_token_env": "MCP_PROXY_UPSTREAM_TOKEN",  # the Mac proxy's token, sent upstream
         "host": "127.0.0.1",
         "port": 8766,
         "db": "~/.local/share/mcp-proxy/relay.db",
@@ -97,6 +115,7 @@ DEFAULTS: dict[str, Any] = {
         "poll_seconds": 15,
         "connect_timeout": 5,
         "request_timeout": 300,
+        "keep_days": 2,  # finished jobs (requests and answers) are deleted after this many days
     },
     "worker": {
         "max_steps": 8,
@@ -105,15 +124,22 @@ DEFAULTS: dict[str, Any] = {
         "connect_timeout": 45,
         "max_output_chars_per_call": 4000,
         "max_output_chars_total": 20000,
+        "max_request_chars": 8000,  # longer forward requests are refused before screening
     },
     # Shared memory library: memory_post / memory_recall / memory_read tools, filed by a librarian model.
     "memory": {
         "enabled": True,
         "path": "~/memory-library",
         "inbox_scan_seconds": 60,
+        "wait_seconds": 40,
+        "max_post_chars": 32000,  # longer posts are refused before screening
+        "max_query_chars": 1000,  # longest memory_post(wait=true) holds a call open; MCP clients often give up at 60 s
         "librarian": {
             "backend": "hackclub",  # Hack Club AI, so it runs on the Pi; "ollama" runs it on this machine
             "model": None,  # defaults to the backend's model
+            # Hack Club only. Filing is extraction, and thinking used up max_tokens before the answer on long
+            # posts. None leaves it to the model, for models that refuse the setting.
+            "reasoning": False,
             "max_attempts": 3,
             "max_note_chars": 16000,
             "context_chars": 8000,

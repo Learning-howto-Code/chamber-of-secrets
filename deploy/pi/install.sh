@@ -23,9 +23,12 @@ if ! grep -qs '^HCAI_KEY=' "$CONF_DIR/.env" "$PROJECT/.env" && [ -z "${HCAI_KEY:
 fi
 "$PROJECT/venv/bin/python" -m mcp_proxy token > /dev/null   # create the bearer token file now
 chmod 600 "$CONF_DIR/.env" 2>/dev/null || true
+chmod 700 "$CONF_DIR"
+[ -d "$HOME/memory-library" ] && chmod 700 "$HOME/memory-library"
 
 for unit in mcp-memory.service mcp-memory-sync.service mcp-memory-sync.timer; do
   sed -e "s#__PROJECT__#$PROJECT#g" -e "s#__USER__#$RUN_AS#g" -e "s#__ONCALENDAR__#$ONCALENDAR#g" \
+      -e "s#__HOME__#$HOME#g" \
       "$PROJECT/deploy/pi/$unit" | sudo tee "/etc/systemd/system/$unit" > /dev/null
 done
 sudo systemctl daemon-reload

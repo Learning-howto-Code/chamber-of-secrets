@@ -23,9 +23,39 @@ from urllib.parse import urlsplit
 import httpx
 from mcp import Client
 from mcp.server.mcpserver import MCPServer
-from mcp.server.transport_security import TransportSecuritySettings
 
 from .config import resolve_secret
+
+UPSTREAM_TOKEN_HELP = ("set {env} to the Mac proxy's bearer token (in ~/.config/mcp-proxy/.env). The relay no longer "
+                       "uses MCP_PROXY_TOKEN for the Mac: it has its own token for cloud agents, so a leaked relay "
+                       "token cannot reach the Mac directly.")
+
+
+class RelayTokenError(RuntimeError):
+    """The relay's tokens are missing or the same."""
+
+
+def upstream_token(cfg: dict[str, Any]) -> str | None:
+    """The Mac proxy's token, which the relay sends upstream. Env var only (Linux has no keychain)."""
+    return resolve_secret(cfg["relay"].get("upstream_token_env"), None)
+
+
+def relay_tokens(cfg: dict[str, Any]) -> tuple[str, str]:
+    """(inbound, upstream): the token cloud agents give the relay, and the Mac's token. Raises if unusable."""
+    from .server import file_token
+
+    rcfg = cfg["relay"]
+    upstream = upstream_token(cfg)
+    if not upstream:
+        raise RelayTokenError(UPSTREAM_TOKEN_HELP.format(env=rcfg.get("upstream_token_env")))
+    inbound = resolve_secret(rcfg.get("token_env"), None) or file_token(
+        Path(rcfg.get("token_file") or "~/.config/mcp-proxy/relay-token").expanduser(), show="mcp-proxy token --relay")
+    if secrets.compare_digest(inbound, upstream):
+        raise RelayTokenError(
+            f"the relay's own token ({rcfg.get('token_env')} or {rcfg.get('token_file')}) is the Mac's token. "
+            "Give cloud agents a different one: unset the variable and the relay creates one "
+            "(print it with: mcp-proxy token --relay).")
+    return inbound, upstream
 
 log = logging.getLogger(__name__)
 
@@ -99,7 +129,7 @@ class JobStore:
         self.db.commit()
 
     def add(self, request: str, server: str | None, note: str | None = None) -> Job:
-        job = Job(id=secrets.token_urlsafe(6), request=request, server=server, created=time.time(),
+        job = Job(id=secrets.token_urlsafe(16), request=request, server=server, created=time.time(),
                   status="queued", note=note)
         self.db.execute(
             "INSERT INTO jobs (id, request, server, created, status, note) VALUES (?, ?, ?, ?, ?, ?)",
@@ -240,13 +270,13 @@ class Relay:
         self.cfg = cfg
         self.ttl = float(rcfg.get("queue_ttl_hours", 24)) * 3600
         self.poll = float(rcfg.get("poll_seconds", 15))
-        token = resolve_secret(cfg["auth"].get("token_env"), cfg["auth"].get("keychain_service"))
         self.link = link or MacLink(
-            rcfg["upstream_url"], token,
+            rcfg["upstream_url"], upstream_token(cfg),
             connect_timeout=float(rcfg.get("connect_timeout", 5)),
             request_timeout=float(rcfg.get("request_timeout", 300)),
         )
         self.store = store or JobStore(rcfg.get("db", "~/.local/share/mcp-proxy/relay.db"))
+        self.keep = float(rcfg.get("keep_days", 2)) * 86400
         self.online = False
         last = self.store.meta("last_seen")
         self.last_seen: float | None = float(last) if last else None
@@ -284,7 +314,8 @@ class Relay:
         """Get the answer to a request that was queued while the Mac was offline."""
         job = self.store.get(job_id)
         if job is None:
-            return f"No job {job_id!r}. Job ids are shown when a request is queued; results are kept for 7 days."
+            return (f"No job {job_id[:40]!r}. Job ids are shown when a request is queued; results are kept for "
+                    f"{self.keep / 86400:g} days.")
         when = _fmt(job.created)
         if job.status == "done":
             return f"Job {job.id} (queued {when}, ran {_fmt(job.finished)}, read-only):\n\n{job.result}"
@@ -365,7 +396,7 @@ class Relay:
         """Run queued jobs read-only, oldest first. Stops at the first sign the Mac is gone again."""
         ran = 0
         async with self._drain_lock:
-            self.store.expire(self.ttl)
+            self.store.expire(self.ttl, self.keep)
             for job in self.store.pending():
                 if not self.online:
                     break
@@ -395,7 +426,7 @@ class Relay:
                 if await self.check() and self.store.pending():
                     await self.drain()
                 else:
-                    self.store.expire(self.ttl)
+                    self.store.expire(self.ttl, self.keep)
             except Exception:  # noqa: BLE001 - the watcher must never die
                 log.exception("relay watcher error")
             await asyncio.sleep(self.poll)
@@ -414,21 +445,16 @@ class Relay:
                           "offline. Pass the job id it gave you.")
         self._registered = True
 
-    async def serve_http(self, token: str | None) -> None:
+    async def serve_http(self, token: str) -> None:
         import uvicorn
 
-        from .server import BearerAuth
+        from .server import build_http_app
 
         scfg = self.cfg["relay"]
         await self.check()
         self.register()
-        app = self.mcp.streamable_http_app(
-            streamable_http_path=self.cfg["server"]["path"],
-            host=scfg["host"],
-            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-        )
-        guarded = BearerAuth(app, token) if token else app
-        config = uvicorn.Config(guarded, host=scfg["host"], port=int(scfg["port"]), log_level="info")
+        app = build_http_app(self.mcp, {**self.cfg, "server": {**self.cfg["server"], "host": scfg["host"]}}, token)
+        config = uvicorn.Config(app, host=scfg["host"], port=int(scfg["port"]), log_level="info")
         watcher = asyncio.create_task(self.watch_forever())
         try:
             await uvicorn.Server(config).serve()

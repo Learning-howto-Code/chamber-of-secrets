@@ -1,3 +1,4 @@
+import asyncio
 import json
 import subprocess
 from pathlib import Path
@@ -361,29 +362,23 @@ def _adds(start, count, file="projects/frc.md"):
             for i in range(start, start + count)]
 
 
-async def test_reply_over_the_limit_is_filed_in_more_passes(tmp_path):
-    from mcp_proxy.memory.librarian import MAX_OPS
-
-    # First reply: 40 adds (over the limit). Second pass: the 15 that are left.
-    backend = FakeLibrarian(operations=[_adds(0, 40), _adds(MAX_OPS, 40 - MAX_OPS)])
+async def test_every_fact_in_a_big_reply_is_filed_from_one_call(tmp_path):
+    backend = FakeLibrarian(operations=[_adds(0, 60)])
     memory = make_memory(tmp_path, backend)
     out = await memory.post("a long note about the robotics team", source="instinct", wait=True)
     text = (memory.library.root / "projects/frc.md").read_text()
-    assert all(f"FRC fact number {i} <!--" in text for i in range(40))
+    assert all(f"FRC fact number {i} <!--" in text for i in range(60))
     assert "over the limit" not in out and "skipped" not in out
-    filing = [p for p in backend.prompts if "<note>" in p]
-    assert len(filing) == 2
-    assert "Already filed from this note" in filing[1] and "FRC fact number 0" in filing[1]
+    assert len([p for p in backend.prompts if "<note>" in p]) == 1
 
 
-async def test_reply_still_over_the_limit_after_all_passes_is_reported(tmp_path):
-    from mcp_proxy.memory.librarian import MAX_OPS, MAX_PASSES
+async def test_reply_over_the_limit_is_reported(tmp_path):
+    from mcp_proxy.memory.librarian import MAX_OPS
 
-    batches = [_adds(i * 100, MAX_OPS + 5) for i in range(MAX_PASSES)]
-    memory = make_memory(tmp_path, FakeLibrarian(operations=batches))
+    memory = make_memory(tmp_path, FakeLibrarian(operations=[_adds(0, MAX_OPS + 5)]))
     out = await memory.post("an endless note", source="instinct", wait=True)
-    assert f"still over the limit after {MAX_PASSES} passes" in out and "post the rest again" in out
-    assert out.count("added to projects/frc.md") == MAX_OPS * MAX_PASSES
+    assert f"5 changes over the limit of {MAX_OPS}" in out and "post the rest again" in out
+    assert out.count("added to projects/frc.md") == MAX_OPS
 
 
 async def test_long_note_is_filed_in_parts(tmp_path):
@@ -411,3 +406,35 @@ def test_split_note_handles_one_huge_line():
     parts = split_note("x" * 13000, 6000)
     assert [len(p) for p in parts] == [6000, 6000, 1000]
     assert split_note("short", 6000) == ["short"] and split_note("  ", 6000) == []
+
+
+async def test_cut_off_reply_is_retried_not_partly_filed(tmp_path):
+    class CutOff(FakeLibrarian):
+        async def chat_with_retry(self, *args, **kwargs):
+            reply = await super().chat_with_retry(*args, **kwargs)
+            reply.truncated = "operations" in reply.content
+            return reply
+
+    memory = make_memory(tmp_path, CutOff(operations=[[{"op": "add", "file": "misc/a.md", "fact": "only the start"}]]))
+    out = await memory.post("a long note", wait=True)
+    assert "cut off" in out and len(memory.library.inbox()) == 1
+    assert memory.library.load("misc/a.md") is None
+
+
+async def test_wait_returns_before_a_slow_librarian_finishes(tmp_path):
+    release = asyncio.Event()
+
+    class Slow(FakeLibrarian):
+        async def chat_with_retry(self, *args, **kwargs):
+            await release.wait()
+            return await super().chat_with_retry(*args, **kwargs)
+
+    memory = make_memory(tmp_path, Slow(operations=[[{"op": "add", "file": "misc/tea.md", "fact": "Likes tea"}]]),
+                         wait_seconds=0.05)
+    out = await memory.post("I like tea", wait=True)
+    assert "still filing" in out and len(memory.library.inbox()) == 1
+
+    release.set()
+    await asyncio.gather(*memory._passes)
+    assert memory.library.inbox() == []
+    assert [e.text for e in memory.library.load("misc/tea.md").entries] == ["Likes tea"]

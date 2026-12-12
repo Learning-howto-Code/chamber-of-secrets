@@ -26,7 +26,7 @@ POST_DESCRIPTION = """Save something to the user's shared memory library so any 
 Send facts worth keeping in plain language: traits ("I'm 5'8\\""), preferences, people, plans, decisions,
 project status, or notes for other agents. A snippet of conversation is fine; a librarian model pulls out the
 lasting facts, files each into the right topic file, and updates facts that changed. Filing happens in the
-background unless `wait` is true. Pass `source` to say who you are (e.g. "claude-code laptop").
+background unless `wait` is true, so leave `wait` off when sending many posts. Pass `source` to say who you are (e.g. "claude-code laptop").
 Every post is screened for prompt injection, and SSNs, card and bank numbers, passwords, keys, one-time codes and
 ID numbers are removed before anything is stored."""
 
@@ -53,6 +53,9 @@ class Memory:
         )
         self.max_attempts = int(lcfg.get("max_attempts", 3))
         self.scan_seconds = float(mcfg.get("inbox_scan_seconds", 60))
+        self.wait_seconds = float(mcfg.get("wait_seconds", 40))
+        self.max_post_chars = int(mcfg.get("max_post_chars", 32000))
+        self.max_query_chars = int(mcfg.get("max_query_chars", 1000))
         self.recall_files = int(rcfg.get("max_files", 6))
         self.recall_chars = int(rcfg.get("max_chars", 12000))
         # Fails closed: with no screener, posts and lookups are refused.
@@ -60,11 +63,15 @@ class Memory:
         self._busy = asyncio.Lock()
         self._wake = asyncio.Event()
         self._results: dict[str, FilingResult | str] = {}
+        self._passes: set[asyncio.Task[Any]] = set()  # keeps passes that outlive their caller referenced
 
     # ---- tools ------------------------------------------------------------
 
     async def post(self, content: str, source: str | None = None, wait: bool = False) -> str:
         source = (_SOURCE.sub("", source or "").strip() or "unknown")[:60]
+        if len(content or "") > self.max_post_chars:
+            return (f"Not saved: the post is {len(content)} characters; the limit is {self.max_post_chars}. "
+                    "Split it into smaller posts.")
         # Sensitive identifiers are cut before the text is stored, logged, screened or shown to the librarian.
         content, removed = scrub((content or "").strip())
         if not content:
@@ -80,13 +87,27 @@ class Memory:
             waiting = len(self.library.inbox())
             return (f"Saved as post {item.id}. The librarian will file it shortly "
                     f"({waiting} post{'s' if waiting != 1 else ''} waiting).{note}")
-        await self.process_inbox()
+        # The pass files every waiting post, so it can outlast the caller's own timeout. It carries on in the
+        # background if it does: the post is already saved.
+        task = asyncio.create_task(self.process_inbox())
+        self._passes.add(task)
+        task.add_done_callback(self._pass_done)
+        finished, _ = await asyncio.wait({task}, timeout=self.wait_seconds)
+        if not finished:
+            return (f"Saved as post {item.id}. The librarian is still filing it in the background; "
+                    f"do not send it again.{note}")
+        task.result()
         outcome = self._results.pop(item.id, None)
         if isinstance(outcome, FilingResult):
             return outcome.summary() + note
         if outcome:
             return f"Post {item.id} is saved in the inbox but not filed yet: {outcome}{note}"
         return f"Post {item.id} is saved in the inbox; it will be filed on the next pass.{note}"
+
+    def _pass_done(self, task: asyncio.Task[Any]) -> None:
+        self._passes.discard(task)
+        if not task.cancelled() and task.exception():
+            log.error("memory inbox pass failed", exc_info=task.exception())
 
     async def _screen(self, text: str, kind: str, source: str) -> str | None:
         """None if the text may go ahead; otherwise the refusal to return. Blocked attempts are logged."""
@@ -102,6 +123,8 @@ class Memory:
         return f"Memory {kind} blocked by the prompt-injection screen: {verdict.reason}"
 
     async def recall(self, query: str, source: str = "agent") -> str:
+        if len(query or "") > self.max_query_chars:
+            return f"Lookup refused: the query is {len(query)} characters; the limit is {self.max_query_chars}."
         query, _ = scrub((query or "").strip())
         if not query:
             return await asyncio.to_thread(self.read, None)

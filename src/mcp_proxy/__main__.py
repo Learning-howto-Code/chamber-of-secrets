@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
+import secrets
 import sys
 from pathlib import Path
 
@@ -31,7 +33,7 @@ async def _list(cfg: dict) -> None:
     async with UpstreamPool(specs, connect_timeout=float(cfg["worker"]["connect_timeout"])) as pool:
         for spec in specs:
             up = pool.upstreams[spec.name]
-            allowed = sum(policy.tool_allowed(spec.name, t.name) for t in up.tools)
+            allowed = sum(policy.tool_allowed(spec.name, t.name, t.destructive_hint) for t in up.tools)
             print(f"{spec.name:<22} {up.status:<6} {policy.privacy(spec.name):<8} "
                   f"tools {allowed}/{len(up.tools)} enabled   <- {spec.source}")
             if up.error:
@@ -110,7 +112,8 @@ def main(argv: list[str] | None = None) -> None:
 
     sub.add_parser("relay", help="run the always-on relay in front of the Mac proxy (e.g. on a Raspberry Pi)")
     sub.add_parser("list", help="show discovered servers, status and routing")
-    sub.add_parser("token", help="print the HTTP bearer token (creates one if missing)")
+    tok = sub.add_parser("token", help="print the HTTP bearer token (creates one if missing)")
+    tok.add_argument("--relay", action="store_true", help="the relay's token for cloud agents, not this server's")
 
     ask = sub.add_parser("ask", help="run one request through the worker and print the result")
     ask.add_argument("request")
@@ -134,19 +137,21 @@ def main(argv: list[str] | None = None) -> None:
     msub.add_parser("status", help="library location, size, inbox and git state")
 
     args = parser.parse_args(argv)
+    # Everything this process creates (tokens, relay.db, library files, logs, temp files) is owner-only.
+    os.umask(0o077)
     _setup_logging(args.verbose)
     cfg = load_config(args.config)
 
     if args.cmd == "relay":
-        from .config import resolve_secret
-        from .relay import Relay
+        from .relay import Relay, RelayTokenError, relay_tokens
 
-        token = resolve_secret(cfg["auth"].get("token_env"), cfg["auth"].get("keychain_service"))
-        if not token:
-            parser.error(f"set {cfg['auth'].get('token_env')} (the Mac proxy's bearer token) first")
         if not cfg["relay"].get("upstream_url"):
             parser.error("set relay.upstream_url (the Mac proxy's tailnet URL) in the config file first")
-        asyncio.run(Relay(cfg).serve_http(token))
+        try:
+            inbound, _ = relay_tokens(cfg)
+        except RelayTokenError as exc:
+            parser.error(str(exc))
+        asyncio.run(Relay(cfg).serve_http(inbound))
     elif args.cmd == "list":
         asyncio.run(_list(cfg))
     elif args.cmd == "ask":
@@ -154,9 +159,17 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "memory":
         _memory(cfg, args)
     elif args.cmd == "token":
-        from .server import ensure_token
+        if args.relay:
+            from .relay import RelayTokenError, relay_tokens
 
-        print(ensure_token(cfg))
+            try:
+                print(relay_tokens(cfg)[0])
+            except RelayTokenError as exc:
+                parser.error(str(exc))
+        else:
+            from .server import ensure_token
+
+            print(ensure_token(cfg))
     elif args.cmd == "serve":
         from .server import MemoryServer, Proxy, ensure_token
 
@@ -167,6 +180,15 @@ def main(argv: list[str] | None = None) -> None:
             if args.no_auth and cfg["server"]["host"] not in ("127.0.0.1", "localhost", "::1"):
                 parser.error("--no-auth is only allowed when binding to localhost")
             token = None if args.no_auth else ensure_token(cfg)
+            if token and args.memory_only:
+                from .relay import upstream_token
+
+                mac = upstream_token(cfg)
+                if mac and secrets.compare_digest(token, mac):
+                    parser.error(
+                        f"the memory server's token ({cfg['auth'].get('token_env')}) is the Mac proxy's token. Give "
+                        "the library its own: remove that variable from ~/.config/mcp-proxy/.env and the server "
+                        "creates one in auth.token_file (print it with: mcp-proxy token).")
             asyncio.run(proxy.serve_http(token))
 
 

@@ -9,6 +9,13 @@ HOUR="${MEMORY_SYNC_HOUR:-3}"
 MINUTE="${MEMORY_SYNC_MINUTE:-15}"
 mkdir -p "$HOME/Library/Logs/mcp-proxy" "$AGENTS"
 
+# Owner-only: keys in .env, logs that quote requests, and the memory library.
+chmod 700 "$HOME/Library/Logs/mcp-proxy"
+find "$HOME/Library/Logs/mcp-proxy" -type f -exec chmod 600 {} +
+for f in "$PROJECT/.env" "$HOME/.config/mcp-proxy/.env"; do [ -f "$f" ] && chmod 600 "$f"; done
+[ -d "$HOME/.config/mcp-proxy" ] && chmod 700 "$HOME/.config/mcp-proxy"
+[ -d "$HOME/memory-library" ] && chmod 700 "$HOME/memory-library"
+
 NAMES=(com.mcp-proxy)
 if [ "${MEMORY_SYNC:-1}" != "0" ]; then
   NAMES+=(com.mcp-proxy.memory-sync)
