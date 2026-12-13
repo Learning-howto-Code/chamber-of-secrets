@@ -113,7 +113,10 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("relay", help="run the always-on relay in front of the Mac proxy (e.g. on a Raspberry Pi)")
     sub.add_parser("list", help="show discovered servers, status and routing")
     tok = sub.add_parser("token", help="print the HTTP bearer token (creates one if missing)")
-    tok.add_argument("--relay", action="store_true", help="the relay's token for cloud agents, not this server's")
+    which = tok.add_mutually_exclusive_group()
+    which.add_argument("--relay", action="store_true", help="the relay's token for cloud agents, not this server's")
+    which.add_argument("--webhook", action="store_true",
+                       help="the secret the relay signs its Mac-online webhooks with (for your receivers)")
 
     ask = sub.add_parser("ask", help="run one request through the worker and print the result")
     ask.add_argument("request")
@@ -159,7 +162,11 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "memory":
         _memory(cfg, args)
     elif args.cmd == "token":
-        if args.relay:
+        if args.webhook:
+            from .notify import webhook_secret
+
+            print(webhook_secret(cfg["relay"]["notify"]))
+        elif args.relay:
             from .relay import RelayTokenError, relay_tokens
 
             try:

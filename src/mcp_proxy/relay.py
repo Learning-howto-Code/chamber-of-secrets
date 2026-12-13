@@ -25,6 +25,7 @@ from mcp import Client
 from mcp.server.mcpserver import MCPServer
 
 from .config import resolve_secret
+from .notify import Notifier, WebhookURLError
 
 UPSTREAM_TOKEN_HELP = ("set {env} to the Mac proxy's bearer token (in ~/.config/mcp-proxy/.env). The relay no longer "
                        "uses MCP_PROXY_TOKEN for the Mac: it has its own token for cloud agents, so a leaked relay "
@@ -65,7 +66,12 @@ HEARTBEAT_MISSES = 2  # failed health checks in a row, mid-request, before the M
 RELAY_NOTE = """This endpoint is a relay in front of the user's Mac. If the Mac is asleep or offline, `forward` \
 answers right away with a job id instead of waiting. The request is queued and runs automatically, read-only \
 (lookups only: nothing is sent, deleted, played or changed), when the Mac is back online. Call `get_result` with \
-the job id later to collect it. Requests that need an action must be sent again once the Mac is online."""
+the job id later to collect it. Requests that need an action must be sent again once the Mac is online. \
+`mac_status` says whether the Mac is online right now."""
+
+NOTIFY_NOTE = """For work that needs several `forward` calls in a row (reading a long iMessage thread, digging \
+through Slack), don't rely on the queue: call `notify_when_online` with your webhook URL and a note saying what to \
+pick up. The relay POSTs to that URL once the Mac is back and stable, and you can then run the calls live."""
 
 DEFAULT_DESCRIPTION = "Run a task on the user's Mac using its local MCP tools. Describe what you want in plain language."
 
@@ -265,7 +271,8 @@ def _describe(exc: BaseException) -> str:
 
 
 class Relay:
-    def __init__(self, cfg: dict[str, Any], link: MacLink | None = None, store: JobStore | None = None):
+    def __init__(self, cfg: dict[str, Any], link: MacLink | None = None, store: JobStore | None = None,
+                 notifier: Notifier | None = None):
         rcfg = cfg["relay"]
         self.cfg = cfg
         self.ttl = float(rcfg.get("queue_ttl_hours", 24)) * 3600
@@ -280,6 +287,13 @@ class Relay:
         self.online = False
         last = self.store.meta("last_seen")
         self.last_seen: float | None = float(last) if last else None
+        # When the current outage began (the last time the Mac answered), kept across relay restarts. Cleared once
+        # the Mac is back and stable, which is when webhooks fire.
+        since = self.store.meta("offline_since")
+        self.offline_since: float | None = float(since) if since else None
+        self._up_streak = 0
+        self.notifier = notifier or Notifier(rcfg, self.store.db)
+        self._background: set[asyncio.Task] = set()
         self._drain_lock = asyncio.Lock()
         self.mcp = MCPServer(
             cfg["server"].get("name", "mcp-proxy"),
@@ -326,6 +340,35 @@ class Relay:
         state = "running now" if job.status == "running" else "waiting for the Mac"
         return (f"Job {job.id} is {state} (queued {when}). Mac {self._status_line()}. Ask again later.")
 
+    async def mac_status(self) -> str:
+        """Whether the Mac is online right now, when it was last seen, and what is waiting for it."""
+        await self.check()
+        jobs = len(self.store.pending())
+        subs = len(self.notifier.subs.waiting())
+        if self.online and self.offline_since is None:
+            head = "The Mac is online."
+        elif self.online:
+            head = (f"The Mac just came back (offline since {_fmt(self.offline_since)}); waiting for it to stay up "
+                    f"before webhooks fire.")
+        else:
+            head = f"The Mac is offline (last seen {_fmt(self.last_seen)})."
+        return f"{head} Queued jobs: {jobs}. Webhook subscriptions waiting: {subs}."
+
+    async def notify_when_online(self, url: str, note: str | None = None) -> str:
+        """Get a webhook POST when the Mac is back online, to then run several `forward` calls live."""
+        if await self.check() and self.offline_since is None:
+            return "The Mac is online now: go ahead with your `forward` calls. No subscription was made."
+        try:
+            sub = self.notifier.subscribe(url, note)
+        except WebhookURLError as exc:
+            return f"Not subscribed: {exc}."
+        return (
+            f"Subscribed as `{sub.id}`. When the Mac is back online and stable, the relay POSTs JSON "
+            f"(event \"mac_online\", with your note and subscription_id) to that URL once, signed in the "
+            f"X-Relay-Signature header. The subscription lapses after {self.notifier.ttl / 3600:g}h. "
+            f"Mac {self._status_line()}."
+        )
+
     # ---- state --------------------------------------------------------------------------------------
 
     def _status_line(self) -> str:
@@ -335,6 +378,33 @@ class Relay:
         if self.online:
             log.info("mac is offline")
         self.online = False
+        self._up_streak = 0
+        if self.offline_since is None:
+            self.offline_since = self.last_seen or time.time()
+            self.store.set_meta("offline_since", str(self.offline_since))
+
+    def _came_back(self) -> None:
+        """Called on each healthy check. Once the Mac has stayed up long enough, fire the webhooks."""
+        self._up_streak += 1
+        if self.offline_since is None or self._up_streak < self.notifier.stable_checks:
+            return
+        since, now = self.offline_since, time.time()
+        self.offline_since = None
+        self.store.set_meta("offline_since", "")
+        # A short outage pings only agents that asked to be told; config webhooks only hear about real outages.
+        long_enough = now - since >= self.notifier.min_offline
+        if not (long_enough and self.notifier.webhooks) and not self.notifier.subs.waiting():
+            return
+        log.info("mac back after %.0f min; sending webhooks", (now - since) / 60)
+        task = asyncio.ensure_future(self._ping(now, since, long_enough))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _ping(self, now: float, since: float, include_config: bool) -> None:
+        try:
+            await self.notifier.mac_online(now, since, len(self.store.pending()), include_config=include_config)
+        except Exception:  # noqa: BLE001 - a webhook problem must never take the relay down
+            log.exception("webhook delivery failed")
 
     def _queued(self, request: str, server: str | None, lead: str = "", note: str | None = None) -> str:
         job = self.store.add(request, server, note=note)
@@ -343,7 +413,7 @@ class Relay:
             f"{head} Your request was queued as job `{job.id}`. When the Mac is back it runs read-only: lookups "
             f"work, but nothing is sent, deleted, played or changed. Call `get_result` with job_id \"{job.id}\" "
             f"later. Queued jobs expire after {self.ttl / 3600:.0f}h."
-        )
+        ) + (f"\n\n{NOTIFY_NOTE}" if self.notifier.agents_allowed else "")
 
     async def check(self) -> bool:
         up = await self.link.healthy()
@@ -354,6 +424,7 @@ class Relay:
                 log.info("mac is online")
                 self.online = True
                 await self.refresh_description()
+            self._came_back()
         else:
             self._went_offline()
         return up
@@ -427,6 +498,7 @@ class Relay:
                     await self.drain()
                 else:
                     self.store.expire(self.ttl, self.keep)
+                self.notifier.subs.expire(self.keep)
             except Exception:  # noqa: BLE001 - the watcher must never die
                 log.exception("relay watcher error")
             await asyncio.sleep(self.poll)
@@ -435,14 +507,28 @@ class Relay:
 
     def register(self) -> None:
         if self._registered:
-            for name in ("forward", "get_result"):
+            for name in ("forward", "get_result", "mac_status", "notify_when_online"):
                 with contextlib.suppress(Exception):
                     self.mcp.remove_tool(name)
         desc = self.store.meta("description") or DEFAULT_DESCRIPTION
-        self.mcp.add_tool(self.forward, name="forward", description=f"{RELAY_NOTE}\n\n{desc}")
+        note = f"{RELAY_NOTE}\n\n{NOTIFY_NOTE}" if self.notifier.agents_allowed else RELAY_NOTE
+        self.mcp.add_tool(self.forward, name="forward", description=f"{note}\n\n{desc}")
         self.mcp.add_tool(self.get_result, name="get_result",
                           description="Collect the answer to a request that `forward` queued while the Mac was "
                           "offline. Pass the job id it gave you.")
+        self.mcp.add_tool(self.mac_status, name="mac_status",
+                          description="Check whether the user's Mac is online right now, when it was last seen, "
+                          "and how many queued jobs and webhook subscriptions are waiting for it. Cheap; call it "
+                          "before starting several `forward` calls in a row, or when a webhook arrives.")
+        if self.notifier.agents_allowed:
+            self.mcp.add_tool(
+                self.notify_when_online, name="notify_when_online",
+                description="Ask to be pinged when the user's Mac is back online. `url`: your https webhook URL "
+                "(its host must be one the relay's owner allowed). `note`: what you want to pick up, echoed back "
+                "in the ping (up to 1000 characters). The relay POSTs JSON once the Mac is back and stable: "
+                "{event: \"mac_online\", online_at, offline_since, offline_minutes, queued_jobs, subscription_id, "
+                "note}, signed in the X-Relay-Signature header. One ping per subscription; it lapses after 24h. "
+                "If the Mac is already online, nothing is subscribed: just go ahead.")
         self._registered = True
 
     async def serve_http(self, token: str) -> None:

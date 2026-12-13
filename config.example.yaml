@@ -106,3 +106,14 @@ memory:
 #   token_env: MCP_RELAY_TOKEN                     # token agents use; else token_file (created on first start)
 #   token_file: ~/.config/mcp-proxy/relay-token
 #   keep_days: 2                                   # finished jobs are deleted after this
+#   notify:                                        # webhooks when the Mac comes back (README: "Getting pinged")
+#     webhooks:                                    # always pinged, after an outage of min_offline_seconds or more
+#       - url: https://<your-receiver>/hooks/mac-online
+#         # secret_env: MY_HOOK_SECRET             # optional own signing secret; default is the relay's
+#     allowed_hosts: []                            # hosts agents may give notify_when_online; empty = tool off
+#     secret_env: MCP_RELAY_WEBHOOK_SECRET         # signing secret; else secret_file (print: mcp-proxy token --webhook)
+#     secret_file: ~/.config/mcp-proxy/webhook-secret
+#     min_offline_seconds: 120
+#     stable_checks: 2                             # healthy checks in a row before the Mac counts as back
+#     attempts: 3
+#     subscription_ttl_hours: 24

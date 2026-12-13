@@ -116,6 +116,20 @@ DEFAULTS: dict[str, Any] = {
         "connect_timeout": 5,
         "request_timeout": 300,
         "keep_days": 2,  # finished jobs (requests and answers) are deleted after this many days
+        # Webhooks POSTed when the Mac comes back online, so agents can run several forward calls live.
+        "notify": {
+            "webhooks": [],  # always pinged: [{"url": ..., "secret_env": optional own signing secret}]
+            "allowed_hosts": [],  # host globs agents may give notify_when_online; empty = that tool is off
+            "secret_env": "MCP_RELAY_WEBHOOK_SECRET",  # signing secret; else read from (or created in) secret_file
+            "secret_file": "~/.config/mcp-proxy/webhook-secret",
+            "min_offline_seconds": 120,  # config webhooks fire only after an outage at least this long
+            "stable_checks": 2,  # healthy checks in a row before the Mac counts as back
+            "timeout": 10,
+            "attempts": 3,  # tries per webhook; retried on timeouts, 408, 429 and 5xx
+            "retry_delays": [2, 10],
+            "subscription_ttl_hours": 24,
+            "max_subscriptions": 50,
+        },
     },
     "worker": {
         "max_steps": 8,
