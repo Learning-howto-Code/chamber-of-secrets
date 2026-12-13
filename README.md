@@ -38,6 +38,8 @@ Raspberry Pi instead (`python -m mcp_proxy relay`, see `src/mcp_proxy/relay.py`)
   **read-only**: only tools that clearly just look things up are offered (`get`, `list`, `search`, `find`, `read`,
   ... and never `send`, `delete`, `play`, `set`, `create`, ...). A request that needs an action has to be sent
   again. The agent collects answers with `get_result(job_id)`.
+- **Multi-step work:** the relay can POST to a webhook when the Mac is back, so an agent can run several
+  `forward` calls live instead. See [Getting pinged when the Mac is back](#getting-pinged-when-the-mac-is-back).
 - Jobs expire after 24 h unrun; finished jobs (request and answer) are deleted after 2 days (`relay.keep_days`).
   A job is retried at most 3 times.
 - If the Mac drops mid-request, the agent is told the outcome is unknown and a read-only rerun is queued.
@@ -104,6 +106,81 @@ The relay refuses to start if its token is the Mac's (see [Security](#security))
 relay:
   upstream_url: https://<mac-name>.<tailnet>.ts.net/mcp
 ```
+
+## Getting pinged when the Mac is back
+
+Queued jobs run one read-only `forward` each. Work that needs several `forward` calls in a row (reading a long
+iMessage thread, then searching Slack, then reading more) has to run live, so the relay can POST to a webhook when
+the Mac comes back, and the agent picks up from there.
+
+- **`mac_status`** (always on): online or offline, when the Mac was last seen, how many jobs and subscriptions are
+  waiting. Cheap; agents can call it before a run of `forward` calls, or when a ping arrives.
+- **`relay.notify.webhooks`**: URLs that are always pinged after an outage of at least 2 minutes
+  (`min_offline_seconds`), so a quick lid open and close doesn't set off a burst of pings.
+- **`notify_when_online(url, note)`**: a one-time subscription an agent makes for itself. Its `note` (what to pick
+  up) comes back in the ping. Subscriptions are pinged after any outage, even a short one, and lapse after 24 h.
+  If the Mac is already online, nothing is subscribed and the agent is told to go ahead.
+
+The Mac counts as back after 2 healthy checks in a row (`stable_checks`, about 30 s). The relay then POSTs:
+
+```json
+{"event": "mac_online", "online_at": "2026-12-13T17:02:11+00:00", "offline_since": "2026-12-13T16:15:40+00:00",
+ "offline_minutes": 47, "queued_jobs": 2, "delivery_id": "...", "sent_at": "...",
+ "subscription_id": "...", "note": "read Sam's texts, then search Slack for the trip thread"}
+```
+
+`subscription_id` and `note` are only in pings to subscriptions. A failed POST is retried twice (timeouts, 408,
+429, 5xx); redirects are not followed. Each attempt is logged (`journalctl --user -u mcp-proxy-relay`).
+
+**Agent webhooks are off until you allow their hosts.** Anyone with the relay token can call `notify_when_online`,
+so without limits a leaked token could make the Pi send requests into your home network or tailnet. Agent URLs must
+be `https`, their host must match `allowed_hosts`, and every address the host resolves to must be public (checked
+again before each send). With `allowed_hosts` empty, the tool isn't offered at all. URLs in `webhooks` are yours,
+so they skip these checks (a tailnet n8n works). In `~/.config/mcp-proxy/config.yaml` on the Pi:
+
+```yaml
+relay:
+  upstream_url: https://<mac-name>.<tailnet>.ts.net/mcp
+  notify:
+    webhooks:
+      - url: https://<your-receiver>/hooks/mac-online
+    allowed_hosts: ["hooks.example.com", "*.n8n.cloud"]
+```
+
+```bash
+micro ~/.config/mcp-proxy/config.yaml
+```
+
+```bash
+systemctl --user restart mcp-proxy-relay
+```
+
+**Checking the signature.** Every POST has `X-Relay-Signature: t=<unix time>,v1=<hex>`, where `v1` is
+HMAC-SHA256 of `<t>.<raw body>` with the relay's webhook secret. The relay creates the secret in
+`~/.config/mcp-proxy/webhook-secret` on first use (or set `MCP_RELAY_WEBHOOK_SECRET`; a webhook in the config can
+have its own with `secret_env`). Print it on the Pi:
+
+```bash
+venv/bin/python -m mcp_proxy token --webhook
+```
+
+A receiver checks it like this (the same as `mcp_proxy.notify.verify`), and should reject pings over 5 minutes
+old:
+
+```python
+import hashlib, hmac, time
+
+def verify(secret: str, body: bytes, header: str, tolerance: int = 300) -> bool:
+    parts = dict(p.split("=", 1) for p in header.split(","))
+    ts = int(parts["t"])
+    if abs(time.time() - ts) > tolerance:
+        return False
+    expected = hmac.new(secret.encode(), f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, parts["v1"])
+```
+
+A ping only says the Mac was up when it was sent. An agent that can't check signatures can still treat it as a hint
+and confirm with `mac_status` before starting.
 
 ## Where the servers come from
 
@@ -400,7 +477,8 @@ The proxy skips any server named `mcp-proxy` during discovery, so it never conne
 | Token | Who holds it | Opens | Where it lives |
 |---|---|---|---|
 | Mac proxy | the relay only | `forward` on the Mac (tailnet only) | Mac keychain `mcp-proxy-token`; on the Pi `MCP_PROXY_UPSTREAM_TOKEN` |
-| Relay | cloud agents | `forward` / `get_result` via the relay | Pi `~/.config/mcp-proxy/relay-token` (`token --relay`) |
+| Relay | cloud agents | `forward` / `get_result` / `mac_status` / `notify_when_online` via the relay | Pi `~/.config/mcp-proxy/relay-token` (`token --relay`) |
+| Webhook secret | your webhook receivers | nothing; it only proves a ping came from the relay | Pi `~/.config/mcp-proxy/webhook-secret` (`token --webhook`) |
 | Memory library | cloud agents | `memory_*` on the Pi | Pi `~/.config/mcp-proxy/token` (`token`) |
 
 The relay and the memory server refuse to start when given the Mac's token.
