@@ -70,7 +70,8 @@ worker:
   max_request_chars: 8000   # longer forward requests are refused
 
 memory:
-  # On the Mac, set enabled: false if the library runs on the Pi (see deploy/pi/), so there is only one library.
+  # On the Mac, set enabled: false if the library runs on the Pi (install mode `proxy` does it), so there is
+  # only one library.
   # Shared memory library: agents call memory_post / memory_recall / memory_read; a librarian model files posts
   # into Markdown topic files. The folder is a git repo that `mcp-proxy memory sync` pushes nightly.
   enabled: true
