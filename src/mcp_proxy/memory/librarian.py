@@ -365,7 +365,8 @@ def build_librarian_backend(cfg: dict[str, Any]) -> ChatBackend:
     if lcfg.get("backend", "hackclub") == "ollama":
         o = cfg["backends"]["ollama"]
         return ChatBackend("ollama-librarian", o["base_url"], lcfg.get("model") or o["model"], private=True,
-                           timeout=float(lcfg.get("timeout", o.get("timeout", 180))))
+                           timeout=float(lcfg.get("timeout", o.get("timeout", 180))),
+                           reasoning=lcfg.get("reasoning", o.get("reasoning", False)))
     h = cfg["backends"].get("hackclub") or {}
     key = resolve_secret(h.get("api_key_env"), h.get("keychain_service"))
     if not key:

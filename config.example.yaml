@@ -52,6 +52,7 @@ backends:
     base_url: http://localhost:11434/v1
     model: qwen3.5:4b  # must be a local model; "-cloud" models are refused
     router_model: null # model that picks servers; defaults to `model`
+    reasoning: false   # no thinking before answering; with it a small model takes minutes a step and calls time out
   hackclub:
     enabled: true                  # false: no Hack Club worker. Screening still uses the key (see `screening`)
     base_url: https://ai.hackclub.com/proxy/v1
