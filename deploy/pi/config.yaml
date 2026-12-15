@@ -1,7 +1,8 @@
 # Config for the memory library on the Raspberry Pi. deploy/pi/install.sh copies it to
 # ~/.config/mcp-proxy/config.yaml if that file does not exist yet.
 # The Pi runs `serve --memory-only`: just memory_post / memory_recall / memory_read, with every model call on
-# Hack Club AI. Put the key in ~/.config/mcp-proxy/.env as HCAI_KEY=...
+# a cloud provider. Put a key in ~/.config/mcp-proxy/.env: HCAI_KEY=... (Hack Club AI) or
+# OPENROUTER_API_KEY=... (OpenRouter). With both set, `provider: auto` uses Hack Club.
 
 server:
   host: 127.0.0.1      # Tailscale Funnel does the public exposure
@@ -15,10 +16,15 @@ auth:
   token_file: ~/.config/mcp-proxy/token   # created on first start, mode 0600; print it with: mcp-proxy token
 
 backends:
+  provider: auto       # or hackclub / openrouter
   hackclub:
     base_url: https://ai.hackclub.com/proxy/v1
     model: deepseek/deepseek-v4-pro
     api_key_env: HCAI_KEY
+  openrouter:
+    base_url: https://openrouter.ai/api/v1
+    model: deepseek/deepseek-v4-pro
+    api_key_env: OPENROUTER_API_KEY
 
 screening:
   model: openai/gpt-oss-safeguard-20b
@@ -26,6 +32,6 @@ screening:
 memory:
   path: ~/memory-library
   librarian:
-    backend: hackclub
+    backend: remote
   screening:
-    backend: hackclub
+    backend: remote

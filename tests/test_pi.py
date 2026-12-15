@@ -1,4 +1,4 @@
-"""The memory library running on its own (the Pi): Hack Club only, memory tools only, file-based token."""
+"""The memory library running on its own (the Pi): cloud models only, memory tools only, file-based token."""
 
 import stat
 
@@ -23,6 +23,7 @@ def cfg_for(tmp_path, **memory):
 
 def test_every_librarian_part_defaults_to_hackclub(tmp_path, monkeypatch):
     monkeypatch.setenv("HCAI_KEY", "test-key")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     cfg = cfg_for(tmp_path)
     librarian = build_librarian_backend(cfg)
     assert librarian.name == "hackclub-librarian" and not librarian.private
@@ -34,12 +35,24 @@ def test_every_librarian_part_defaults_to_hackclub(tmp_path, monkeypatch):
 
 def test_no_key_means_no_ollama_fallback(tmp_path, monkeypatch):
     monkeypatch.delenv("HCAI_KEY", raising=False)
-    monkeypatch.setattr("mcp_proxy.memory.librarian.resolve_secret", lambda *a: None)
-    monkeypatch.setattr("mcp_proxy.screen.resolve_secret", lambda *a: None)
+    monkeypatch.setattr("mcp_proxy.llm.resolve_secret", lambda *a: None)
     cfg = cfg_for(tmp_path)
     librarian = build_librarian_backend(cfg)
     assert librarian.name == "hackclub-librarian" and "11434" not in librarian.base_url
     assert build_memory_screener(cfg) is None  # posts and lookups are refused, not run unscreened
+
+
+def test_openrouter_key_alone_runs_the_library(tmp_path, monkeypatch):
+    monkeypatch.delenv("HCAI_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    cfg = _deep_merge(cfg_for(tmp_path), {"backends": {"hackclub": {"keychain_service": None},
+                                                       "openrouter": {"keychain_service": None}}})
+    librarian = build_librarian_backend(cfg)
+    assert librarian.name == "openrouter-librarian" and librarian.api_key == "or-key"
+    assert librarian.base_url == "https://openrouter.ai/api/v1"
+    screen = build_memory_screener(cfg)
+    assert screen is not None and screen.backend.base_url == "https://openrouter.ai/api/v1"
+    assert screen.backend.api_key == "or-key" and screen.model == "openai/gpt-oss-safeguard-20b"
 
 
 def test_ollama_is_opt_in(tmp_path):

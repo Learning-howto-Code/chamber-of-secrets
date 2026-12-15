@@ -13,8 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any
 
-from ..config import resolve_secret
-from ..llm import BackendError, ChatBackend
+from ..llm import BackendError, ChatBackend, missing_key_hint, remote_provider
 from .sensitive import find_sensitive, scrub
 from .store import (
     SEED_FOLDERS,
@@ -356,23 +355,23 @@ def _meta_value(text: str) -> str:
 
 
 def build_librarian_backend(cfg: dict[str, Any]) -> ChatBackend:
-    """Hack Club AI by default, so the librarian runs anywhere (the Pi has no Ollama). `backend: ollama` is opt-in.
+    """The cloud provider by default, so the librarian runs anywhere (the Pi has no Ollama). `backend: ollama` is
+    opt-in; `hackclub` or `openrouter` pins a provider, `remote` follows `backends.provider`.
 
-    With no Hack Club key there is no fallback: posts wait in the inbox and recall uses keyword matching until a
-    key is set, instead of quietly trying an Ollama that is not there.
+    With no key there is no fallback: posts wait in the inbox and recall uses keyword matching until a key is set,
+    instead of quietly trying an Ollama that is not there.
     """
     lcfg = (cfg.get("memory") or {}).get("librarian") or {}
-    if lcfg.get("backend", "hackclub") == "ollama":
+    choice = lcfg.get("backend", "remote")
+    if choice == "ollama":
         o = cfg["backends"]["ollama"]
         return ChatBackend("ollama-librarian", o["base_url"], lcfg.get("model") or o["model"], private=True,
-                           timeout=float(lcfg.get("timeout", o.get("timeout", 180))),
-                           reasoning=lcfg.get("reasoning", o.get("reasoning", False)))
-    h = cfg["backends"].get("hackclub") or {}
-    key = resolve_secret(h.get("api_key_env"), h.get("keychain_service"))
-    if not key:
-        log.error("no Hack Club AI key (%s): the librarian cannot file posts until one is set", h.get("api_key_env"))
-    return ChatBackend("hackclub-librarian", h.get("base_url", "https://ai.hackclub.com/proxy/v1"),
-                       lcfg.get("model") or h.get("model", "deepseek/deepseek-v4-pro"), api_key=key,
+                           timeout=float(lcfg.get("timeout", o.get("timeout", 180))))
+    p = remote_provider(cfg, choice)
+    if not p.api_key:
+        log.error("no API key for %s: the librarian cannot file posts until one is set", missing_key_hint(cfg, choice))
+    h = p.settings
+    return ChatBackend(f"{p.name}-librarian", h["base_url"], lcfg.get("model") or h["model"], api_key=p.api_key,
                        timeout=float(lcfg.get("timeout", h.get("timeout", 120))),
                        max_tokens=lcfg.get("max_tokens") or h.get("max_tokens"),
                        reasoning=lcfg.get("reasoning", False))

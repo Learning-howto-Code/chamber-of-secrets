@@ -306,6 +306,7 @@ async def test_max_tokens_sent_only_when_set(monkeypatch):
 
     # Defaults reach every Hack Club backend: worker, screener, librarian. Ollama stays uncapped.
     monkeypatch.setenv("HCAI_KEY", "test-key")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     cfg = _deep_merge(DEFAULTS, {"backends": {"hackclub": {"keychain_service": None}}})
     local, remote = build_backends(cfg)
     assert remote.max_tokens == 8192 and local.max_tokens is None
@@ -354,3 +355,80 @@ async def test_timeouts_become_backend_errors_even_on_the_retry():
                     transport=httpx.MockTransport(handler))
     with pytest.raises(BackendError, match="timed out after 7s"):
         await b.chat_with_retry([{"role": "user", "content": "hi"}])
+
+
+def _keys(monkeypatch, hcai=None, openrouter=None, **backends):
+    for env, value in (("HCAI_KEY", hcai), ("OPENROUTER_API_KEY", openrouter)):
+        if value:
+            monkeypatch.setenv(env, value)
+        else:
+            monkeypatch.delenv(env, raising=False)
+    return _deep_merge(DEFAULTS, {"backends": {"hackclub": {"keychain_service": None},
+                                               "openrouter": {"keychain_service": None}, **backends}})
+
+
+def test_provider_auto_prefers_hackclub_then_openrouter(monkeypatch):
+    from mcp_proxy.llm import build_backends
+    from mcp_proxy.screen import build_screener
+
+    _, remote = build_backends(_keys(monkeypatch, hcai="hc", openrouter="or"))
+    assert remote.name == "hackclub" and remote.api_key == "hc"
+
+    cfg = _keys(monkeypatch, openrouter="or")
+    _, remote = build_backends(cfg)
+    assert remote.name == "openrouter" and remote.base_url == "https://openrouter.ai/api/v1"
+    assert remote.api_key == "or" and remote.max_tokens == 8192
+    screen = build_screener(cfg)
+    assert screen.backend.name == "openrouter-screen" and screen.backend.api_key == "or"
+
+    _, remote = build_backends(_keys(monkeypatch))
+    assert remote is None and build_screener(_keys(monkeypatch)) is None
+
+
+def test_provider_can_be_pinned(monkeypatch):
+    from mcp_proxy.llm import build_backends
+    from mcp_proxy.memory.librarian import build_librarian_backend
+    from mcp_proxy.screen import build_screener
+
+    cfg = _keys(monkeypatch, hcai="hc", openrouter="or", provider="openrouter")
+    assert build_backends(cfg)[1].name == "openrouter"
+    assert build_screener(cfg).backend.api_key == "or"
+    assert build_librarian_backend(cfg).name == "openrouter-librarian"
+
+    # Pinned to a provider with no key: nothing falls back to the other one.
+    cfg = _keys(monkeypatch, hcai="hc", provider="openrouter")
+    assert build_backends(cfg)[1] is None and build_screener(cfg) is None
+
+    # The librarian can be pinned on its own.
+    cfg = _deep_merge(_keys(monkeypatch, hcai="hc", openrouter="or"), {"memory": {"librarian": {"backend": "openrouter"}}})
+    assert build_librarian_backend(cfg).api_key == "or"
+
+    with pytest.raises(ValueError, match="unknown provider"):
+        build_backends(_keys(monkeypatch, hcai="hc", provider="openai"))
+
+
+def test_disabled_hackclub_worker_moves_to_openrouter_but_screen_keeps_hackclub(monkeypatch):
+    from mcp_proxy.llm import build_backends
+    from mcp_proxy.screen import build_screener
+
+    cfg = _keys(monkeypatch, hcai="hc", openrouter="or", hackclub={"enabled": False, "keychain_service": None})
+    assert build_backends(cfg)[1].name == "openrouter"
+    assert build_screener(cfg).backend.name == "hackclub-screen"
+
+
+async def test_forward_description_names_the_screening_provider(pool, monkeypatch):
+    cfg = {"backends": {"provider": "openrouter", "openrouter": {"keychain_service": None}}}
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or")
+    from mcp_proxy.screen import build_screener
+    screener = build_screener(_deep_merge(DEFAULTS, cfg))
+    proxy = proxy_with(pool, FakeBackend("ollama", [], private=True), None, screener=screener, cfg=cfg)
+    proxy.register()
+    desc = (await proxy.mcp.list_tools())[0].description
+    assert "sent to OpenRouter to be screened" in desc
+
+
+async def test_remote_failure_note_names_the_provider(pool):
+    local = FakeBackend("ollama", [route("spotify-applescript"), final("ok")], private=True)
+    remote = FakeBackend("openrouter", [], private=False, fail=BackendError("no credit", status=402))
+    out = await proxy_with(pool, local, remote).forward("what's playing")
+    assert "OpenRouter failed (402); reran on local model" in out

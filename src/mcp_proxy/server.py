@@ -22,7 +22,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from .config import keychain_secret, resolve_secret
 from .discovery import discover
-from .llm import build_backends
+from .llm import PROVIDER_LABELS, build_backends, remote_provider
 from .memory import Memory
 from .policy import Policy
 from .screen import build_screener
@@ -41,7 +41,7 @@ FORWARD_INTRO = """Run a task on the user's Mac using its local MCP tools. Descr
 (e.g. "what song is playing on Spotify", "list my calendar events tomorrow"). A worker model on the Mac picks and \
 calls the tools, then returns its answer plus the raw tool outputs. Optionally pass `server` (a name below, or \
 several comma-separated) to skip routing. Private servers run only on a local model: their tools and tool output \
-never leave the Mac. Every request's text is first sent to Hack Club AI to be screened for prompt injection; requests \
+never leave the Mac. Every request's text is first sent to {screen_provider} to be screened for prompt injection; requests \
 that look like injection (rule overrides, authority claims, sending data to third parties) are refused. Tools marked \
 (disabled) are blocked by the proxy's policy. Once a private server's output has been read, only look-up tools stay \
 available for the rest of that request. Contact details in private message output are redacted.
@@ -49,8 +49,8 @@ available for the rest of that request. Contact details in private message outpu
 Available servers and tools:"""
 
 
-def build_description(pool: UpstreamPool, policy: Policy) -> str:
-    lines = [FORWARD_INTRO]
+def build_description(pool: UpstreamPool, policy: Policy, screen_provider: str = "Hack Club AI") -> str:
+    lines = [FORWARD_INTRO.format(screen_provider=screen_provider)]
     for name, up in pool.upstreams.items():
         state = "" if up.status == "up" else f", {up.status}"
         lines.append(f"\n[{name}] ({policy.privacy(name)}{state})")
@@ -84,6 +84,10 @@ class Proxy:
         local, remote = backends if backends is not None else build_backends(cfg)
         if screener is _UNSET:
             screener = build_screener(cfg)
+        # Named in the forward description, so agents know where request text goes.
+        name = getattr(getattr(screener, "backend", None), "name", "").split("-", 1)[0]
+        self.screen_provider = (PROVIDER_LABELS[name] if name in PROVIDER_LABELS
+                                else remote_provider(cfg, (cfg.get("screening") or {}).get("provider")).label)
         self.worker = Worker(pool, self.policy, local, remote, cfg, screener=screener)
         self.keep_awake = KeepAwake()
         if memory is _UNSET:
@@ -121,7 +125,7 @@ class Proxy:
         if self._registered:
             with contextlib.suppress(Exception):
                 self.mcp.remove_tool("forward")
-        self.mcp.add_tool(self.forward, name="forward", description=build_description(self.pool, self.policy))
+        self.mcp.add_tool(self.forward, name="forward", description=build_description(self.pool, self.policy, self.screen_provider))
         self._registered = True
         if self.memory and not self._memory_registered:
             self.memory.register(self.mcp)
@@ -317,7 +321,7 @@ class HostGuard:
 class RateLimit:
     """ASGI wrapper: at most `per_minute` authenticated HTTP requests a minute (token bucket), then 429.
 
-    Every client shares the one bearer token, so this caps total spend on Hack Club AI if the token leaks.
+    Every client shares the one bearer token, so this caps total spend on the cloud model if the token leaks.
     0 turns it off. /healthz is not counted.
     """
 

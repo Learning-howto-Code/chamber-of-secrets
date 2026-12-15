@@ -21,9 +21,10 @@ discovery:
   extra_path: []       # extra dirs to put on PATH for stdio servers
 
 screening:
-  # Every forward request is checked for prompt injection on Hack Club AI first (uses the hackclub key below).
-  # The request text is sent to Hack Club, even for private servers. Fails closed: no key, an error or an
+  # Every forward request is checked for prompt injection on the cloud provider first (backends.provider, below).
+  # The request text is sent there, even for private servers. Fails closed: no key, an error or an
   # unclear verdict blocks the request.
+  # provider: openrouter          # optional: screen on a different provider than backends.provider
   model: openai/gpt-oss-safeguard-20b
   max_tokens: 2048
   timeout: 30
@@ -48,6 +49,11 @@ tools:
   deny_destructive: true   # tools the server itself marks destructive are off unless in `allow`
 
 backends:
+  # Cloud provider for public work, screening and the librarian:
+  #   auto        Hack Club AI if HCAI_KEY is set, else OpenRouter if OPENROUTER_API_KEY is set
+  #   hackclub    Hack Club AI only
+  #   openrouter  OpenRouter only
+  provider: auto
   ollama:
     base_url: http://localhost:11434/v1
     model: qwen3.5:4b  # must be a local model; "-cloud" models are refused
@@ -60,6 +66,13 @@ backends:
     api_key_env: HCAI_KEY          # read from env or the project .env
     keychain_service: mcp-proxy-hackclub
     max_tokens: 8192               # output cap; without one Hack Club may refuse pricier models (HTTP 402)
+  openrouter:
+    enabled: true                  # false: no OpenRouter worker. Screening still uses the key
+    base_url: https://openrouter.ai/api/v1
+    model: deepseek/deepseek-v4-pro  # any OpenRouter model slug
+    api_key_env: OPENROUTER_API_KEY  # read from env or the project .env
+    keychain_service: mcp-proxy-openrouter
+    max_tokens: 8192               # output cap; OpenRouter also checks credit against the worst case (HTTP 402)
 
 worker:
   max_steps: 8
@@ -80,7 +93,8 @@ memory:
   max_post_chars: 32000      # longer posts are refused
   max_query_chars: 1000
   librarian:
-    backend: hackclub        # Hack Club AI, so the librarian also runs on the Pi; ollama runs it on this Mac
+    backend: remote          # backends.provider, so it also runs on the Pi; hackclub/openrouter pin one;
+                             # ollama runs it on this Mac
     model: null              # defaults to the backend's model
     reasoning: false         # no thinking before the answer: faster, and it can't use up the output-token cap
     max_attempts: 3          # unusable replies before a post moves to _inbox/failed/
@@ -89,10 +103,10 @@ memory:
     max_chars: 12000
   screening:
     # Every memory_post and memory_recall is checked for prompt injection first; fails closed.
-    # hackclub: same model and key as `screening` above. Post text goes to Hack Club (after SSNs, card and
-    #           bank numbers, passwords and keys are stripped).
+    # remote:   same model as `screening` above, on backends.provider (hackclub or openrouter pins one).
+    #           Post text goes there (after SSNs, card and bank numbers, passwords and keys are stripped).
     # ollama:   runs on this machine; needs a local safeguard model (ollama pull gpt-oss-safeguard:20b).
-    backend: hackclub
+    backend: remote
     model: null
   git:
     remote: origin
