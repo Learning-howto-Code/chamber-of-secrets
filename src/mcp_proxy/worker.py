@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from .llm import BackendError, ChatBackend
+from .llm import BackendError, ChatBackend, provider_label
 from .policy import Policy
 from .redact import redact
 from .screen import Screener
@@ -159,7 +159,7 @@ class Worker:
         # Injection screen runs first; nothing else happens unless it clearly passes (fail closed).
         if self.screener is None:
             return ForwardResult(
-                answer="Request blocked: injection screening is unavailable (no Hack Club AI key).",
+                answer="Request blocked: injection screening is unavailable (no Hack Club AI or OpenRouter key).",
                 backend="screen", model="-", servers=[],
             )
         verdict = await self.screener.check(request, server_hint)
@@ -188,7 +188,7 @@ class Worker:
         if private or self.remote is None:
             backend = self.local
             if not private and self.remote is None:
-                notes.append("Hack Club backend unavailable; ran locally")
+                notes.append("no cloud backend (Hack Club AI or OpenRouter key) available; ran locally")
         else:
             backend = self.remote
             # Structural guarantee: the remote model never receives a private server's tools.
@@ -204,7 +204,7 @@ class Worker:
             if backend is self.remote and ran:
                 # Rerunning would repeat tool calls that already happened (a second skip, a second message).
                 log.warning("remote backend failed after %d tool call(s) (%s); not retrying", len(ran), exc)
-                notes.append(f"Hack Club failed ({exc.status or 'network'}) after {len(ran)} tool call(s); not rerun "
+                notes.append(f"{provider_label(backend.name)} failed ({exc.status or 'network'}) after {len(ran)} tool call(s); not rerun "
                              "on the local model, so nothing runs twice")
                 return ForwardResult(
                     answer=f"The model failed partway through: {exc}. Tool calls that already ran are listed below.",
@@ -212,7 +212,7 @@ class Worker:
                 )
             if backend is self.remote:
                 log.warning("remote backend failed (%s); retrying on local model", exc)
-                notes.append(f"Hack Club failed ({exc.status or 'network'}); reran on local model")
+                notes.append(f"{provider_label(backend.name)} failed ({exc.status or 'network'}); reran on local model")
                 result = await self._loop(self.local, request, servers, read_only)
             else:
                 return ForwardResult(

@@ -18,8 +18,9 @@ if [ ! -f "$CONF_DIR/config.yaml" ]; then
   cp "$PROJECT/deploy/pi/config.yaml" "$CONF_DIR/config.yaml"
   echo "Copied the Pi config to $CONF_DIR/config.yaml"
 fi
-if ! grep -qs '^HCAI_KEY=' "$CONF_DIR/.env" "$PROJECT/.env" && [ -z "${HCAI_KEY:-}" ]; then
-  echo "WARNING: no HCAI_KEY found. Add it to $CONF_DIR/.env, or every post and lookup will be refused."
+if ! grep -qsE '^(HCAI_KEY|OPENROUTER_API_KEY)=' "$CONF_DIR/.env" "$PROJECT/.env" \
+    && [ -z "${HCAI_KEY:-}" ] && [ -z "${OPENROUTER_API_KEY:-}" ]; then
+  echo "WARNING: no HCAI_KEY or OPENROUTER_API_KEY found. Add one to $CONF_DIR/.env, or every post and lookup will be refused."
 fi
 "$PROJECT/venv/bin/python" -m mcp_proxy token > /dev/null   # create the bearer token file now
 chmod 600 "$CONF_DIR/.env" 2>/dev/null || true

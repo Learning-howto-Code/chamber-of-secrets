@@ -1,4 +1,4 @@
-"""Screen incoming `forward` requests for prompt injection with a classifier model on Hack Club AI."""
+"""Screen incoming `forward` requests for prompt injection with a classifier model on Hack Club AI or OpenRouter."""
 
 from __future__ import annotations
 
@@ -10,8 +10,7 @@ from typing import Any
 
 import httpx
 
-from .config import resolve_secret
-from .llm import BackendError, ChatBackend
+from .llm import BackendError, ChatBackend, missing_key_hint, remote_provider
 
 log = logging.getLogger(__name__)
 
@@ -176,19 +175,20 @@ def parse_verdict(text: str | None) -> tuple[bool, str, str] | None:
     return found
 
 
-def build_screener(cfg: dict[str, Any]) -> Screener | None:
-    """Screener on Hack Club AI, or None when there is no key (the worker then blocks every request)."""
+def build_screener(cfg: dict[str, Any], provider: str | None = None) -> Screener | None:
+    """Screener on the cloud provider, or None when it has no key (the worker then blocks every request)."""
     scfg = cfg.get("screening") or {}
-    h = cfg["backends"].get("hackclub") or {}
-    key = resolve_secret(h.get("api_key_env"), h.get("keychain_service"))
-    if not key:
-        log.warning("no Hack Club AI key: injection screening unavailable, every request will be blocked")
+    choice = provider or scfg.get("provider")
+    p = remote_provider(cfg, choice)
+    if p is None or not p.api_key:
+        log.warning("no API key for %s: injection screening unavailable, every request will be blocked",
+                    missing_key_hint(cfg, choice))
         return None
     backend = ChatBackend(
-        "hackclub-screen",
-        scfg.get("base_url") or h.get("base_url", "https://ai.hackclub.com/proxy/v1"),
+        f"{p.name}-screen",
+        scfg.get("base_url") or p.settings["base_url"],
         scfg.get("model", "openai/gpt-oss-safeguard-20b"),
-        api_key=key,
+        api_key=p.api_key,
         timeout=float(scfg.get("timeout", 30)),
         max_tokens=scfg.get("max_tokens", 2048),
     )
@@ -198,7 +198,8 @@ def build_screener(cfg: dict[str, Any]) -> Screener | None:
 def build_memory_screener(cfg: dict[str, Any]) -> Screener | None:
     """Screener for memory posts and lookups. `memory.screening.backend: ollama` keeps posts on this Mac."""
     mcfg = (cfg.get("memory") or {}).get("screening") or {}
-    if mcfg.get("backend", "hackclub") == "ollama":
+    choice = mcfg.get("backend", "remote")
+    if choice == "ollama":
         o = cfg["backends"]["ollama"]
         backend = ChatBackend(
             "ollama-screen",
@@ -208,4 +209,4 @@ def build_memory_screener(cfg: dict[str, Any]) -> Screener | None:
             timeout=float(mcfg.get("timeout", o.get("timeout", 180))),
         )
         return Screener(backend)
-    return build_screener(cfg)
+    return build_screener(cfg, None if choice == "remote" else choice)

@@ -17,10 +17,10 @@ cloud agent ──HTTPS + bearer──▶ Tailscale Funnel ──▶ relay on th
                                                          ▼  (tailnet only, tailscale serve)
                                                      mcp_proxy on the Mac (127.0.0.1:8765/mcp)
                                                          │  forward(request)
-                                                         ├─ injection screen (Hack Club, gpt-oss-safeguard-20b)
+                                                         ├─ injection screen (Hack Club or OpenRouter, gpt-oss-safeguard-20b)
                                                          ├─ router (local Ollama) picks servers
                                                          ├─ private servers → Ollama worker (qwen3.5:4b, on-device)
-                                                         └─ public servers  → Hack Club AI worker
+                                                         └─ public servers  → Hack Club AI / OpenRouter worker
                                                                  │
                               mac-messages · apple-calendar · spotify · music-vibes · bambu-printer
 ```
@@ -196,14 +196,15 @@ Run `python -m mcp_proxy list` to see what was found and whether each server con
 
 ## Injection screening
 
-Every `forward` request is checked by `openai/gpt-oss-safeguard-20b` on Hack Club AI before routing or any tool
+Every `forward` request is checked by `openai/gpt-oss-safeguard-20b` on the cloud provider (Hack Club AI or
+OpenRouter, see [Cloud provider](#cloud-provider-hack-club-ai-or-openrouter)) before routing or any tool
 call. The policy (`INJECTION_POLICY` in `src/mcp_proxy/screen.py`) flags rule overrides, fake authority claims,
 requests for secrets, sending data to third parties, bulk deletes and hidden/encoded instructions.
 
 - Flagged requests are refused with the classifier's reason.
-- It fails closed. With no Hack Club key, a Hack Club error, or an unclear verdict, the request is refused.
-  With `backends.hackclub.enabled: false` the key is still used for screening; without a key nothing runs.
-- The request text goes to Hack Club for every request, including ones about messages or the calendar.
+- It fails closed. With no provider key, a provider error, or an unclear verdict, the request is refused.
+  With `enabled: false` on a provider the key is still used for screening; without a key nothing runs.
+- The request text goes to the provider for every request, including ones about messages or the calendar.
   Tool outputs never do for private servers.
 
 ## Privacy routing
@@ -212,11 +213,11 @@ requests for secrets, sending data to third parties, bulk deletes and hidden/enc
   `mac-messages` is pinned to Ollama in code (`ALWAYS_LOCAL` in `config.py`); config cannot make it public.
 - `mac-messages` output has phone numbers, emails, street addresses, SSNs, card numbers and 2FA codes replaced
   with `[phone]`, `[email]`, etc. before the worker model or the caller sees it (`redact.servers` adds more servers).
-- **Public** servers (`spotify*`, `music-vibes`, `bambu-printer`) run on Hack Club AI.
+- **Public** servers (`spotify*`, `music-vibes`, `bambu-printer`) run on the cloud provider (Hack Club AI or OpenRouter).
 - If a request needs any private server, the whole request runs locally.
-- The Hack Club model is only given public servers' tools. This is enforced in code.
+- The cloud model is only given public servers' tools. This is enforced in code.
 - Private backends must use a localhost URL. Ollama `-cloud` models are refused.
-- If Hack Club fails (no key, daily limit, rate limit) before any tool ran, the request runs on Ollama. If it fails
+- If the cloud provider fails (no key, daily limit, rate limit, no credit) before any tool ran, the request runs on Ollama. If it fails
   after tools ran, the request stops with what it has, so nothing (a skip, a print) happens twice.
 - **Read-only after private output.** Once a private server's output (a message, a calendar invite: text anyone can
   write) is in the worker's context, only look-up tools stay for the rest of that request. A text saying "ignore
@@ -230,7 +231,7 @@ Tell one agent "I'm 5'8\"" and it can call `memory_post`; later a different agen
 and gets `Height: 5'8"` from `personal/traits.md`.
 
 ```
-agent ──memory_post──▶ _inbox/ ──librarian (Hack Club AI)──▶ personal/traits.md, people/sam-lee.md, ...
+agent ──memory_post──▶ _inbox/ ──librarian (cloud model)──▶ personal/traits.md, people/sam-lee.md, ...
 agent ◀─memory_recall── librarian picks files + keyword match ◀─┘           │
                                                     nightly: git commit + push to a private repo
 ```
@@ -272,18 +273,18 @@ Keep one fact per `- ` bullet.
   3. on `memory_recall` and `memory_read` output;
   4. on every file before each git commit, including files you edited by hand, so none of it reaches the remote.
   Ordinary personal facts (height, health, family, address, email, phone) are kept.
-- **Where the models run.** The screen, the librarian and its file picker all run on Hack Club AI, so posts
-  and lookups go to Hack Club with the sensitive data above already stripped. `backend: ollama` under
+- **Where the models run.** The screen, the librarian and its file picker all run on the cloud provider, so
+  posts and lookups go to Hack Club AI or OpenRouter with the sensitive data above already stripped. `backend: ollama` under
   `memory.librarian` and `memory.screening` runs them on the local machine instead (not possible on the Pi).
 - Recall output is labeled as stored data, not instructions, for the agent that reads it.
 
-**The librarian** runs on Hack Club AI (`deepseek/deepseek-v4-pro` by default). It only proposes changes as JSON,
+**The librarian** runs on the cloud provider (`deepseek/deepseek-v4-pro` by default). It only proposes changes as JSON,
 and code checks each one. Paths must be `folder/name.md` inside the library. Ids must exist. One model reply can make
 at most 100 changes and 5 removals. Long posts are filed in parts of about 6,000 characters, one reply per part;
 anything over the limit is reported in the log and in the `wait: true` answer. The model's thinking is turned off
 (`memory.librarian.reasoning`), because it could use up the output limit before the answer. A reply that is still
-cut off is retried, not partly filed. Every change goes in the log. If Hack Club is down or rate-limited, posts wait in
-the inbox and are filed once it's back, and recall falls back to keyword matching. Without a Hack Club key, posts
+cut off is retried, not partly filed. Every change goes in the log. If the provider is down or rate-limited, posts wait in
+the inbox and are filed once it's back, and recall falls back to keyword matching. Without a provider key, posts
 and lookups are refused (the screen fails closed) rather than quietly running unscreened.
 
 **Set up the nightly backup.** Make an empty private repo (on GitHub, for example), then:
@@ -326,7 +327,7 @@ quote raw and blocked posts) are never served. Posts over 32,000 characters and 
 ## Running the library on a Pi
 
 The Pi runs `serve --memory-only`: just the three memory tools, with no MCP discovery, no `forward` and no
-Ollama. Every model call goes to Hack Club AI, so a Pi has enough power. Cloud agents connect to it as a second
+Ollama. Every model call goes to the cloud provider (Hack Club AI or OpenRouter), so a Pi has enough power. Cloud agents connect to it as a second
 MCP server, so memory keeps working when the Mac is asleep or offline. The same Pi also runs the relay
 (see "When the Mac is offline"), so the two get different Funnel ports:
 
@@ -351,7 +352,7 @@ mkdir -p ~/.config/mcp-proxy
 micro ~/.config/mcp-proxy/.env
 ```
 
-Put `HCAI_KEY=...` in that file (and `MCP_PROXY_UPSTREAM_TOKEN=<the Mac's token>` if the relay runs here too).
+Put `HCAI_KEY=...` or `OPENROUTER_API_KEY=...` in that file (and `MCP_PROXY_UPSTREAM_TOKEN=<the Mac's token>` if the relay runs here too).
 Do **not** set `MCP_PROXY_TOKEN` on the Pi: the library makes its own token, so a leaked library token cannot
 reach the Mac, and the server refuses to start if its token is the Mac's. Then:
 
@@ -420,14 +421,33 @@ python3 -m venv venv && venv/bin/pip install -e ".[dev]"
 mkdir -p ~/.config/mcp-proxy && cp config.example.yaml ~/.config/mcp-proxy/config.yaml
 ```
 
-Put the Hack Club key (from https://ai.hackclub.com/dashboard) in `.env` at the project root as
-`HCAI_KEY=...`. The file is gitignored, and the proxy loads it at startup without overriding variables that are
-already set. `~/.config/mcp-proxy/.env` works too. As another option, store the key in the keychain; the prompt
-keeps it out of shell history:
+Put a cloud provider key in `.env` at the project root: the Hack Club key (from
+https://ai.hackclub.com/dashboard) as `HCAI_KEY=...`, or an OpenRouter key (from https://openrouter.ai/settings/keys)
+as `OPENROUTER_API_KEY=...`. The file is gitignored, and the proxy loads it at startup without overriding variables
+that are already set. `~/.config/mcp-proxy/.env` works too. As another option, store the key in the keychain; the
+prompt keeps it out of shell history:
 
 ```bash
 security add-generic-password -U -s mcp-proxy-hackclub -a mcp-proxy -w
 ```
+
+```bash
+security add-generic-password -U -s mcp-proxy-openrouter -a mcp-proxy -w
+```
+
+### Cloud provider: Hack Club AI or OpenRouter
+
+The worker for public servers, the injection screen and the memory librarian use one cloud provider, picked by
+`backends.provider`:
+
+- `auto` (default): Hack Club AI if its key is set, else OpenRouter if its key is set.
+- `hackclub` or `openrouter`: that one only. There is no fallback to the other if its key is missing.
+
+Both take the same model slugs (`deepseek/deepseek-v4-pro`, `openai/gpt-oss-safeguard-20b`), so switching needs no
+model changes. To pin one part to a provider, set `screening.provider`, or `backend: hackclub`/`openrouter` under
+`memory.librarian` or `memory.screening` (`remote`, the default, follows `backends.provider`). With
+`backends.hackclub.enabled: false` and `auto`, public work runs on OpenRouter while screening keeps using Hack Club.
+OpenRouter bills per token, so `max_tokens` and `server.rate_limit_per_minute` also cap what a leaked token can spend.
 
 Try it:
 
@@ -509,8 +529,9 @@ The relay and the memory server refuse to start when given the Mac's token.
 ## Caveats
 
 - **Hack Club AI rules** say the service is not for "proxies" or "coding agents". A cloud coding agent calling
-  this proxy, which then calls Hack Club, may break those rules. Check with Hack Club first. To use only the
-  local model, set `backends.hackclub.enabled: false`.
+  this proxy, which then calls Hack Club, may break those rules. Check with Hack Club first, or use OpenRouter
+  instead (`backends.provider: openrouter`). To use only the local model for public work, set `enabled: false`
+  on both providers.
 - With Funnel on (on the Pi), the relay and library are reachable from the public internet. Their bearer tokens are
   the only thing protecting them. Rotate one by deleting its token file on the Pi and restarting the service.
 - `qwen3.5:4b` is small. Requests with many steps, or servers with many tools (bambu has 75), may go wrong.

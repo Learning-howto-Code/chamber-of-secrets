@@ -77,6 +77,9 @@ DEFAULTS: dict[str, Any] = {
     # deny_destructive: tools whose server marks them destructive (MCP destructiveHint) are off unless allowed.
     "tools": {"deny": DEFAULT_DENY, "allow": [], "deny_destructive": True},
     "backends": {
+        # Cloud provider for public work, the injection screen and the librarian: "auto" (Hack Club AI if its key
+        # is set, else OpenRouter), "hackclub" or "openrouter".
+        "provider": "auto",
         "ollama": {
             "base_url": "http://localhost:11434/v1",
             "model": "qwen3.5:4b",
@@ -94,9 +97,19 @@ DEFAULTS: dict[str, Any] = {
             # a cap some models are refused with HTTP 402 (spending limit). Leaves room for reasoning models.
             "max_tokens": 8192,
         },
+        "openrouter": {
+            "enabled": True,  # false keeps public work off it; the screen and librarian may still use the key
+            "base_url": "https://openrouter.ai/api/v1",
+            "model": "deepseek/deepseek-v4-pro",
+            "api_key_env": "OPENROUTER_API_KEY",
+            "keychain_service": "mcp-proxy-openrouter",
+            "timeout": 120,
+            "max_tokens": 8192,  # same reason as Hack Club: OpenRouter also checks credit against the worst case
+        },
     },
-    # Every `forward` request is screened for prompt injection on Hack Club AI before anything else runs.
-    # Uses the hackclub base_url and key. Fails closed: no key, an error or an unclear verdict blocks the request.
+    # Every `forward` request is screened for prompt injection on the cloud provider before anything else runs.
+    # Uses that provider's base_url and key (`provider` here overrides `backends.provider`). Fails closed: no key,
+    # an error or an unclear verdict blocks the request.
     "screening": {"model": "openai/gpt-oss-safeguard-20b", "timeout": 30, "max_tokens": 2048},
     # Servers whose tool output has contact details redacted (ALWAYS_LOCAL servers are always included).
     "redact": {"servers": ["mac-messages"]},
@@ -149,9 +162,11 @@ DEFAULTS: dict[str, Any] = {
         "max_post_chars": 32000,  # longer posts are refused before screening
         "max_query_chars": 1000,  # longest memory_post(wait=true) holds a call open; MCP clients often give up at 60 s
         "librarian": {
-            "backend": "hackclub",  # Hack Club AI, so it runs on the Pi; "ollama" runs it on this machine
+            # "remote" follows backends.provider, so it runs on the Pi; "hackclub" or "openrouter" pins one;
+            # "ollama" runs it on this machine.
+            "backend": "remote",
             "model": None,  # defaults to the backend's model
-            # Hack Club only. Filing is extraction, and thinking used up max_tokens before the answer on long
+            # Cloud providers only. Filing is extraction, and thinking used up max_tokens before the answer on long
             # posts. None leaves it to the model, for models that refuse the setting.
             "reasoning": False,
             "max_attempts": 3,
@@ -160,9 +175,9 @@ DEFAULTS: dict[str, Any] = {
         },
         "recall": {"max_files": 6, "max_chars": 12000},
         # Every memory_post and memory_recall is screened for prompt injection first (fails closed).
-        # hackclub uses the same model and key as `screening`; ollama runs it on this machine (needs a local
-        # safeguard model, e.g. `ollama pull gpt-oss-safeguard:20b`).
-        "screening": {"backend": "hackclub", "model": None, "timeout": 60},
+        # remote/hackclub/openrouter use the same model as `screening` with that provider's key; ollama runs it on
+        # this machine (needs a local safeguard model, e.g. `ollama pull gpt-oss-safeguard:20b`).
+        "screening": {"backend": "remote", "model": None, "timeout": 60},
         "git": {
             "remote": "origin",
             "branch": "main",
