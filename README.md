@@ -35,4 +35,4 @@ Give all of your agents the URL from your tailscale funnel (supplied during setu
 
 # AI Statement
 
-Full transparency, this project's codebase is primarily maintained by ai, and was built with opus. This readme is 100% written by me, a real human.
+Full transparency, this project's codebase is primarily maintained by ai, and was built with Opus 5.5. This readme is 100% written by me, a real human.
