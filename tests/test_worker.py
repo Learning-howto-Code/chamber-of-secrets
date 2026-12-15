@@ -8,7 +8,7 @@ from mcp.server.mcpserver import MCPServer
 
 from mcp_proxy.config import DEFAULTS, _deep_merge
 from mcp_proxy.discovery import ServerSpec
-from mcp_proxy.llm import BackendError, ChatBackend, ChatReply, ToolCall
+from mcp_proxy.llm import BackendError, ChatBackend, ChatReply, ToolCall, build_backends
 from mcp_proxy.screen import Screener
 from mcp_proxy.server import BearerAuth, Proxy
 from mcp_proxy.upstream import UpstreamPool
@@ -330,6 +330,13 @@ async def test_reasoning_flag_and_truncated_reply(monkeypatch):
     assert (await backend(reasoning=False).chat([{"role": "user", "content": "hi"}])).truncated
     await backend().chat([{"role": "user", "content": "hi"}])
     assert bodies[0]["reasoning"] == {"enabled": False} and "reasoning" not in bodies[1]
+
+    # Ollama only honours reasoning_effort "none"; the local worker turns thinking off by default.
+    local = ChatBackend("ollama", "http://localhost:11434/v1", "m", private=True, reasoning=False,
+                        transport=httpx.MockTransport(handler))
+    await local.chat([{"role": "user", "content": "hi"}])
+    assert bodies[2]["reasoning_effort"] == "none" and "reasoning" not in bodies[2]
+    assert build_backends(_deep_merge(DEFAULTS, {}))[0].reasoning is False
 
     monkeypatch.setenv("HCAI_KEY", "test-key")
     assert build_librarian_backend(_deep_merge(DEFAULTS, {})).reasoning is False
