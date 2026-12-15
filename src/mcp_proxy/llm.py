@@ -102,7 +102,11 @@ class ChatBackend:
             body["response_format"] = {"type": "json_object"}
         if self.max_tokens:
             body["max_tokens"] = self.max_tokens
-        if self.reasoning is not None:
+        if self.reasoning is False and self.private:
+            # Ollama ignores `reasoning` and `think` on /v1; only reasoning_effort "none" stops a thinking model
+            # (qwen3.5 wrote ~2000 hidden tokens, about two minutes, before even a one-line answer).
+            body["reasoning_effort"] = "none"
+        elif self.reasoning is not None:
             body["reasoning"] = {"enabled": self.reasoning}
         async with self._client() as client:
             resp = await client.post(f"{self.base_url}/chat/completions", json=body)
@@ -171,7 +175,8 @@ def assert_local(base_url: str, model: str) -> None:
 def build_backends(cfg: dict[str, Any]) -> tuple[ChatBackend, ChatBackend | None]:
     bcfg = cfg["backends"]
     o = bcfg["ollama"]
-    local = ChatBackend("ollama", o["base_url"], o["model"], private=True, timeout=o.get("timeout", 180))
+    local = ChatBackend("ollama", o["base_url"], o["model"], private=True, timeout=o.get("timeout", 180),
+                        reasoning=o.get("reasoning", False))
     if o.get("router_model"):
         assert_local(o["base_url"], o["router_model"])
     h = bcfg.get("hackclub") or {}

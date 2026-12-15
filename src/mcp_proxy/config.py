@@ -82,6 +82,9 @@ DEFAULTS: dict[str, Any] = {
             "model": "qwen3.5:4b",
             "router_model": None,  # defaults to `model`
             "timeout": 180,
+            # False: no thinking before the answer. On a small local model thinking took minutes a step, so agents'
+            # MCP calls timed out. None leaves it to the model.
+            "reasoning": False,
         },
         "hackclub": {
             "enabled": True,
