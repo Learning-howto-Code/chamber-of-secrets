@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import logging
 import re
+import shutil
+import time
+from pathlib import Path
 from typing import Any
 
 from ..llm import BackendError, ChatBackend
@@ -56,6 +60,8 @@ class Memory:
         self.wait_seconds = float(mcfg.get("wait_seconds", 40))
         self.max_post_chars = int(mcfg.get("max_post_chars", 32000))
         self.max_query_chars = int(mcfg.get("max_query_chars", 1000))
+        self.min_free_mb = float(mcfg.get("min_free_mb", 200))
+        self._low_space_warned: float | None = None
         self.recall_files = int(rcfg.get("max_files", 6))
         self.recall_chars = int(rcfg.get("max_chars", 12000))
         # Fails closed: with no screener, posts and lookups are refused.
@@ -79,8 +85,13 @@ class Memory:
         refusal = await self._screen(content, "post", source)
         if refusal:
             return refusal
-        self.library.ensure()
-        item = self.library.add_to_inbox(content, source)
+        self.check_free_space()
+        try:
+            self.library.ensure()
+            item = self.library.add_to_inbox(content, source)
+        except OSError as exc:
+            log.error("memory post from %s not saved: %s", source, exc, exc_info=True)
+            return f"Not saved: {write_failure(exc)}"
         note = f"\nRemoved before saving: {describe(removed)}." if removed else ""
         if not wait:
             self._wake.set()
@@ -96,7 +107,11 @@ class Memory:
         if not finished:
             return (f"Saved as post {item.id}. The librarian is still filing it in the background; "
                     f"do not send it again.{note}")
-        task.result()
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            # Already logged by _pass_done. The post itself is saved; only filing failed.
+            reason = write_failure(exc) if isinstance(exc, OSError) else "the filing pass hit an unexpected error"
+            return (f"Post {item.id} is saved in the inbox but could not be filed: {reason}. "
+                    f"Do not send it again; it will be filed on a later pass.{note}")
         outcome = self._results.pop(item.id, None)
         if isinstance(outcome, FilingResult):
             return outcome.summary() + note
@@ -211,6 +226,7 @@ class Memory:
     async def run_forever(self) -> None:
         """Background task: file posts when one arrives, and re-check the inbox every `scan_seconds`."""
         while True:
+            self.check_free_space()
             try:
                 await self.process_inbox()
             except Exception:  # keep the server alive; the posts stay in the inbox
@@ -218,6 +234,16 @@ class Memory:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), timeout=self.scan_seconds)
             self._wake.clear()
+
+    def check_free_space(self) -> float | None:
+        """Free megabytes where the library lives; logs a warning (at most hourly) when below `min_free_mb`."""
+        free = free_mb(self.library.root)
+        if free is not None and free < self.min_free_mb and (
+                self._low_space_warned is None or time.monotonic() - self._low_space_warned > 3600):
+            self._low_space_warned = time.monotonic()
+            log.warning("memory library disk is low on space: %.0f MB free at %s (warning below %.0f MB); "
+                        "posts will fail once it is full", free, self.library.root, self.min_free_mb)
+        return free
 
     # ---- MCP wiring ---------------------------------------------------------
 
@@ -234,6 +260,29 @@ class Memory:
         mcp.add_tool(memory_post, name="memory_post", description=POST_DESCRIPTION)
         mcp.add_tool(memory_recall, name="memory_recall", description=RECALL_DESCRIPTION)
         mcp.add_tool(memory_read, name="memory_read", description=READ_DESCRIPTION)
+
+
+def free_mb(path: Path) -> float | None:
+    """Free space in MB on the disk holding `path` (or its nearest existing parent); None if unknown."""
+    for p in (path, *path.parents):
+        if p.exists():
+            try:
+                return shutil.disk_usage(p).free / 1_000_000
+            except OSError:
+                return None
+    return None
+
+
+def write_failure(exc: OSError) -> str:
+    """Why a library write failed, in words for the agent. No paths: they stay in the server log."""
+    if isinstance(exc, TimeoutError):
+        return "the library is locked by another process (probably the nightly sync); try again in a minute"
+    if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        return ("the memory server's disk is full (No space left on device). "
+                "Tell the user to free space on the server, then send the post again")
+    if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+        return f"the memory server cannot write to its library ({exc.strerror}). Tell the user to check its permissions"
+    return f"the memory server could not write the post ({exc.strerror or type(exc).__name__})"
 
 
 def render_doc(d: Doc) -> str:

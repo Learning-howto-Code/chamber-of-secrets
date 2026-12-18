@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import json
 import subprocess
 from pathlib import Path
@@ -438,3 +439,62 @@ async def test_wait_returns_before_a_slow_librarian_finishes(tmp_path):
     await asyncio.gather(*memory._passes)
     assert memory.library.inbox() == []
     assert [e.text for e in memory.library.load("misc/tea.md").entries] == ["Likes tea"]
+
+
+def _disk_full(*args, **kwargs):
+    raise OSError(errno.ENOSPC, "No space left on device", "/home/jake/memory-library/_inbox/x.md")
+
+
+async def test_disk_full_post_says_why_instead_of_crashing(tmp_path, monkeypatch):
+    backend = FakeLibrarian()
+    memory = make_memory(tmp_path, backend)
+    monkeypatch.setattr(memory.library, "add_to_inbox", _disk_full)
+    proxy = Proxy(memory.cfg, pool=UpstreamPool([]), backends=(backend, None), screener=None, memory=memory)
+    proxy.register()
+    async with Client(proxy.mcp) as client:
+        out = await client.call_tool("memory_post", {"content": "I like tea", "source": "test"})
+    text = out.content[0].text
+    assert not out.is_error
+    assert text.startswith("Not saved:") and "disk is full" in text
+    assert "/home/jake" not in text  # paths stay in the server log
+
+
+async def test_locked_library_and_other_write_errors(tmp_path, monkeypatch):
+    memory = make_memory(tmp_path, FakeLibrarian())
+
+    def locked(*a, **k):
+        raise TimeoutError(f"library at {memory.library.root} is locked by another process")
+
+    monkeypatch.setattr(memory.library, "add_to_inbox", locked)
+    out = await memory.post("I like tea")
+    assert "locked by another process" in out and str(tmp_path) not in out
+
+    def denied(*a, **k):
+        raise PermissionError(errno.EACCES, "Permission denied", "/x")
+
+    monkeypatch.setattr(memory.library, "add_to_inbox", denied)
+    assert "cannot write to its library (Permission denied)" in await memory.post("I like tea")
+
+
+async def test_wait_reports_a_filing_pass_that_fails_to_write(tmp_path, monkeypatch):
+    memory = make_memory(tmp_path, FakeLibrarian(operations=[[{"op": "add", "file": "misc/tea.md",
+                                                                "fact": "Likes tea"}]]))
+    monkeypatch.setattr(memory.library, "log_intake", _disk_full)
+    out = await memory.post("I like tea", wait=True)
+    assert "saved in the inbox but could not be filed" in out and "disk is full" in out
+    assert len(memory.library.inbox()) == 1
+
+
+def test_low_disk_space_is_logged_once_an_hour(tmp_path, monkeypatch, caplog):
+    memory = make_memory(tmp_path, FakeLibrarian(), min_free_mb=500)
+    monkeypatch.setattr("mcp_proxy.memory.service.free_mb", lambda path: 120.0)
+    with caplog.at_level("WARNING", logger="mcp_proxy.memory.service"):
+        assert memory.check_free_space() == 120.0
+        memory.check_free_space()
+    assert [r.message for r in caplog.records].count(
+        caplog.records[0].message) == 1 and "120 MB free" in caplog.records[0].message
+
+
+def test_free_mb_uses_nearest_existing_parent(tmp_path):
+    from mcp_proxy.memory.service import free_mb
+    assert free_mb(tmp_path / "not" / "made" / "yet") > 0

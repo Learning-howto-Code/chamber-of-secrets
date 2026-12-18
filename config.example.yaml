@@ -78,6 +78,7 @@ memory:
   inbox_scan_seconds: 60     # how often the server re-checks the inbox for posts it could not file yet
   wait_seconds: 40           # longest memory_post(wait: true) waits before answering "still filing"
   max_post_chars: 32000      # longer posts are refused
+  min_free_mb: 200           # warn in the log when the library's disk has less free space than this
   max_query_chars: 1000
   librarian:
     backend: hackclub        # Hack Club AI, so the librarian also runs on the Pi; ollama runs it on this Mac

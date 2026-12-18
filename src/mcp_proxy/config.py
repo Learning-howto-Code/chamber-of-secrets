@@ -150,6 +150,7 @@ DEFAULTS: dict[str, Any] = {
         "inbox_scan_seconds": 60,
         "wait_seconds": 40,
         "max_post_chars": 32000,  # longer posts are refused before screening
+        "min_free_mb": 200,  # log a warning when the library's disk has less free space than this
         "max_query_chars": 1000,  # longest memory_post(wait=true) holds a call open; MCP clients often give up at 60 s
         "librarian": {
             "backend": "hackclub",  # Hack Club AI, so it runs on the Pi; "ollama" runs it on this machine
